@@ -42,3 +42,6 @@ src/PassCrate.WebSite/wwwroot/dist/
 *.aab
 *.ipa
 *.xcarchive
+
+# Isolated local security validation output
+.security-build/

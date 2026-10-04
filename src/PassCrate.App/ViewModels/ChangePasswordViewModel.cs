@@ -67,8 +67,8 @@ public sealed partial class ChangePasswordViewModel(ICloudSyncService cloudSync)
         await Shell.Current.DisplayAlertAsync(
             "Passphrase changed",
             cloudRecoveryPending
-                ? "Your new passphrase protects this phone. PassCrate will update cloud recovery automatically when the connection is available. Keep your previous passphrase until Cloud Sync shows Ready."
-                : "Your vault passphrase now protects local and cloud recovery access.",
+                ? "Your new passphrase and encryption key protect this phone. Reconnect Cloud Sync if disabled, then sync to finish updating cloud recovery. Keep your previous passphrase until Cloud Sync shows Ready. Enable biometric unlock again if needed, and restore the updated backup on other devices after preserving unsynced changes."
+                : "Your passphrase and encryption key have changed. Enable biometric unlock again if needed. Other devices must restore the current cloud backup with the new passphrase; preserve any unsynced changes first.",
             "Done");
         await Shell.Current.GoToAsync("..");
     }, "Unable to change the vault passphrase.");

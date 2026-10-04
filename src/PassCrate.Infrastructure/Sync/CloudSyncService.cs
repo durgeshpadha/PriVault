@@ -90,7 +90,7 @@ public sealed partial class CloudSyncService(
             var storage = providerFactory.Get(provider);
             var remote = await DownloadSnapshotHeadersAsync(storage, cancellationToken).ConfigureAwait(false);
             var vaultId = current?.VaultId ?? Guid.NewGuid().ToString("N");
-            var isReenablingExistingVault = current is { IsEnabled: false };
+            var isReenablingExistingVault = current is not null;
             if (remote.Any(item => !StringComparer.Ordinal.Equals(item.Snapshot.Header.VaultId, vaultId)))
             {
                 throw new CloudVaultMismatchException();
@@ -133,8 +133,9 @@ public sealed partial class CloudSyncService(
                         storage,
                         vaultId,
                         dataEncryptionKey,
-                        cancellationToken).ConfigureAwait(false);
-                    if (remote.Any(item => item.Snapshot.Header.VaultId == vaultId) && valid.Count == 0)
+                        cancellationToken,
+                        current is { IsRecoveryUploadPending: true } ? current.Generation : 0).ConfigureAwait(false);
+                    if (remote.Any(item => item.Snapshot.Header.VaultId == vaultId) && valid.Count == 0 && current is not { IsRecoveryUploadPending: true })
                     {
                         throw new CloudSnapshotUnavailableException();
                     }
@@ -210,6 +211,11 @@ public sealed partial class CloudSyncService(
         var operationToken = _activeSync.Token;
         try
         {
+            // Rotation or disconnect may have completed while this call waited.
+            configuration = await syncRepository.GetConfigurationAsync(operationToken).ConfigureAwait(false)
+                ?? throw new InvalidOperationException("Cloud sync is not enabled.");
+            if (configuration is not { IsEnabled: true }) throw new InvalidOperationException("Cloud sync is not enabled.");
+            EnsureUnlocked();
             SetStatus(
                 CloudSyncState.Syncing,
                 configuration.Provider,
@@ -223,7 +229,8 @@ public sealed partial class CloudSyncService(
                     storage,
                     configuration.VaultId,
                     dataEncryptionKey,
-                    operationToken).ConfigureAwait(false);
+                    operationToken,
+                    configuration.IsRecoveryUploadPending ? configuration.Generation : 0).ConfigureAwait(false);
                 var uploadConfiguration = configuration.IsRecoveryUploadPending
                     ? configuration with { IsRecoveryUploadPending = false }
                     : valid.Count == 0
@@ -302,165 +309,72 @@ public sealed partial class CloudSyncService(
     }
 
     public async Task ChangePassphraseAsync(
-        string currentPassphrase,
-        string newPassphrase,
-        CancellationToken cancellationToken = default)
+        string currentPassphrase, string newPassphrase, CancellationToken cancellationToken = default)
     {
         CredentialPolicy.ValidateVaultPassphrase(newPassphrase);
-        await keyManagement.VerifyPassphraseAsync(currentPassphrase, cancellationToken).ConfigureAwait(false);
-
-        var configuration = await syncRepository.GetConfigurationAsync(cancellationToken).ConfigureAwait(false);
-        if (configuration is not { IsEnabled: true } || configuration.Version != 2)
-        {
-            await keyManagement.ChangePassphraseAsync(
-                currentPassphrase,
-                newPassphrase,
-                cancellationToken).ConfigureAwait(false);
-            return;
-        }
-
-        EnsureUnlocked();
-        EnsureNetworkAvailable(configuration);
         await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            SetStatus(
-                CloudSyncState.Syncing,
-                configuration.Provider,
-                "Updating encrypted cloud recovery…",
-                configuration.LastSuccessfulSyncAt);
+            var configuration = await syncRepository.GetConfigurationAsync(cancellationToken).ConfigureAwait(false);
+            if (configuration is null)
+            {
+                await keyManagement.ChangePassphraseAsync(currentPassphrase, newPassphrase, cancellationToken).ConfigureAwait(false);
+                return;
+            }
+            EnsureUnlocked();
+            EnsureNetworkAvailable(configuration);
             await authorization.AuthorizeAsync(configuration.Provider, cancellationToken).ConfigureAwait(false);
             var storage = providerFactory.Get(configuration.Provider);
-            var dataEncryptionKey = session.UseKey(key => key.ToArray());
-            try
-            {
-                var valid = await DownloadValidSnapshotsAsync(
-                    storage,
-                    configuration.VaultId,
-                    dataEncryptionKey,
-                    cancellationToken).ConfigureAwait(false);
-                var heads = FindHeads(valid);
-                var parents = heads
-                    .Select(item => item.Snapshot.Header.SnapshotId)
-                    .Order(StringComparer.Ordinal)
-                    .ToArray();
-                var generation = Math.Max(
-                    configuration.Generation,
-                    valid.Count == 0 ? 0 : valid.Max(item => item.Snapshot.Header.Generation)) + 1;
-                var recovery = await snapshots.CreateRecoveryEnvelopeAsync(
-                    configuration.VaultId,
-                    newPassphrase,
-                    dataEncryptionKey,
-                    cancellationToken).ConfigureAwait(false);
-                var state = await syncRepository.ExportStateV2Async(
-                    configuration.DeviceId,
-                    cancellationToken).ConfigureAwait(false);
-                foreach (var head in heads)
+            await keyManagement.RotateDataKeyAsync(currentPassphrase, newPassphrase,
+                async (oldKey, newKey, metadata, token) =>
                 {
-                    state = merger.Merge(state, head.State!).State;
-                }
+                    var valid = await DownloadValidSnapshotsAsync(storage, configuration.VaultId, oldKey, token,
+                        configuration.IsRecoveryUploadPending ? configuration.Generation : 0).ConfigureAwait(false);
+                    var heads = FindHeads(valid);
+                    var parents = heads.Select(item => item.Snapshot.Header.SnapshotId).Order(StringComparer.Ordinal).ToArray();
+                    var generation = Math.Max(configuration.Generation,
+                        valid.Count == 0 ? 0 : valid.Max(item => item.Snapshot.Header.Generation)) + 1;
+                    var state = await syncRepository.ExportStateV2Async(configuration.DeviceId, token).ConfigureAwait(false);
+                    foreach (var head in heads) state = merger.Merge(state, head.State!).State;
+                    var rotated = PassCrate.Infrastructure.KeyManagement.DataKeyRotation.Reencrypt(state, oldKey, newKey, encryption);
+                    var recovery = await snapshots.CreateRecoveryEnvelopeAsync(configuration.VaultId,
+                        newPassphrase, newKey, token).ConfigureAwait(false);
 
-                // First upload and verify a checkpoint that still uses the old
-                // recovery envelope. A crash before the local transaction therefore
-                // leaves both local and cloud recovery on the old passphrase.
-                var checkpoint = await UploadSnapshotOnlyAsync(
-                    storage,
-                    configuration,
-                    state,
-                    parents,
-                    generation,
-                    dataEncryptionKey,
-                    cancellationToken).ConfigureAwait(false);
-                await VerifyOrDeleteUploadedSnapshotAsync(
-                    storage,
-                    checkpoint,
-                    dataEncryptionKey,
-                    cancellationToken).ConfigureAwait(false);
-
-                var pendingConfiguration = configuration with
-                {
-                    Version = 2,
-                    IsEnabled = true,
-                    Recovery = recovery,
-                    HeadSnapshotIds = [checkpoint.Snapshot.Header.SnapshotId],
-                    Generation = generation,
-                    LastSuccessfulSyncAt = checkpoint.CompletedAt,
-                    IsRecoveryUploadPending = true,
-                };
-                var metadata = await keyManagement.PreparePassphraseChangeMetadataAsync(
-                    newPassphrase,
-                    dataEncryptionKey,
-                    cancellationToken).ConfigureAwait(false);
-                try
-                {
-                    await syncRepository.CommitPassphraseRotationAsync(
-                        metadata,
-                        pendingConfiguration,
-                        cancellationToken).ConfigureAwait(false);
-                }
-                catch
-                {
+                    // A verified old-key checkpoint protects crash recovery before
+                    // the local atomic commit. No new-key state is published yet.
+                    var checkpoint = await UploadSnapshotOnlyAsync(storage, configuration, state,
+                        parents, generation, oldKey, token).ConfigureAwait(false);
+                    await VerifyOrDeleteUploadedSnapshotAsync(storage, checkpoint, oldKey, token).ConfigureAwait(false);
+                    var pending = configuration with
+                    {
+                        Recovery = recovery,
+                        HeadSnapshotIds = [checkpoint.Snapshot.Header.SnapshotId],
+                        Generation = generation,
+                        LastSuccessfulSyncAt = checkpoint.CompletedAt,
+                        IsRecoveryUploadPending = true,
+                    };
+                    await syncRepository.CommitPassphraseRotationAsync(metadata, rotated, pending, token).ConfigureAwait(false);
+                    // From this point the new passphrase/key are durable. Publication
+                    // failure must never restore the old in-memory key.
                     try
                     {
-                        await storage.DeleteAsync(checkpoint.File.ProviderFileId, CancellationToken.None).ConfigureAwait(false);
+                        var upload = await UploadStateAsync(storage, pending with { IsRecoveryUploadPending = false },
+                            rotated, pending.HeadSnapshotIds, generation + 1, newKey, token).ConfigureAwait(false);
+                        SetStatus(configuration.IsEnabled ? CloudSyncState.Ready : CloudSyncState.Disabled,
+                            configuration.Provider, "Passphrase and encryption key changed. Other devices must restore the current backup.",
+                            upload.CompletedAt, CountConflicts(rotated));
                     }
-                    catch
+                    catch (Exception)
                     {
-                        // This checkpoint still uses the old recovery envelope and
-                        // is safe to retain if cleanup is temporarily unavailable.
+                        SetStatus(CloudSyncState.Error, configuration.Provider,
+                            configuration.IsEnabled
+                                ? "Passphrase changed on this phone. Cloud recovery will retry automatically."
+                                : "Passphrase changed on this phone. Cloud recovery will retry when you reconnect cloud sync.",
+                            checkpoint.CompletedAt, CountConflicts(rotated));
                     }
-
-                    throw;
-                }
-
-                try
-                {
-                    var completedConfiguration = pendingConfiguration with
-                    {
-                        IsRecoveryUploadPending = false,
-                    };
-                    var upload = await UploadStateAsync(
-                        storage,
-                        completedConfiguration,
-                        state,
-                        [checkpoint.Snapshot.Header.SnapshotId],
-                        generation + 1,
-                        dataEncryptionKey,
-                        cancellationToken).ConfigureAwait(false);
-                    SetStatus(
-                        CloudSyncState.Ready,
-                        configuration.Provider,
-                        "Vault passphrase changed and cloud recovery updated.",
-                        upload.CompletedAt,
-                        CountConflicts(state));
-                }
-                catch (Exception)
-                {
-                    // The local metadata and sync configuration were committed in
-                    // one transaction. Keep the new local passphrase and let the
-                    // next normal sync publish its pending recovery envelope.
-                    SetStatus(
-                        CloudSyncState.Error,
-                        configuration.Provider,
-                        "Passphrase changed on this phone. Cloud recovery will retry automatically.",
-                        checkpoint.CompletedAt,
-                        CountConflicts(state));
-                }
-            }
-            finally
-            {
-                CryptographicOperations.ZeroMemory(dataEncryptionKey);
-            }
+                }, cancellationToken).ConfigureAwait(false);
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
-        {
-            SetFailureStatus(exception, configuration.Provider, configuration.LastSuccessfulSyncAt);
-            throw;
-        }
-        finally
-        {
-            _operationLock.Release();
-        }
+        finally { _operationLock.Release(); }
     }
 
     public async Task RestoreAsync(
@@ -482,6 +396,8 @@ public sealed partial class CloudSyncService(
         {
             SetStatus(CloudSyncState.Connecting, request.Provider, "Downloading your cloud backup…");
             await authorization.AuthorizeAsync(request.Provider, cancellationToken).ConfigureAwait(false);
+            var restoreGeneration = session.Generation;
+            session.ValidateGeneration(restoreGeneration);
             var storage = providerFactory.Get(request.Provider);
             var candidates = (await DownloadSnapshotHeadersAsync(storage, cancellationToken).ConfigureAwait(false))
                 .Where(item => item.Snapshot.Header.VaultId == request.VaultId)
@@ -538,12 +454,14 @@ public sealed partial class CloudSyncService(
                 merged = merger.Merge(merged, head.State!).State;
             }
 
+            session.ValidateGeneration(restoreGeneration);
             await syncRepository.BeginRestoreAsync(cancellationToken).ConfigureAwait(false);
             localMutationStarted = true;
             await keyManagement.InitializeRestoredVaultAsync(
                 request.VaultPassphrase,
                 dataEncryptionKey,
-                cancellationToken).ConfigureAwait(false);
+                cancellationToken,
+                restoreGeneration).ConfigureAwait(false);
             var now = DateTimeOffset.UtcNow;
             var configuration = new CloudSyncConfiguration
             {
@@ -646,6 +564,7 @@ public sealed partial class CloudSyncService(
         await _operationLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         byte[]? originalDataEncryptionKey = null;
         var replacementCommitted = false;
+        long replacementGeneration = session.Generation;
         try
         {
             SetStatus(CloudSyncState.Connecting, request.Provider, "Verifying the cloud backup before replacing this vault…");
@@ -678,6 +597,7 @@ public sealed partial class CloudSyncService(
             };
             originalDataEncryptionKey = session.UseKey(key => key.ToArray());
             keyManagement.LockVault();
+            replacementGeneration = session.Generation;
             await syncRepository.ReplaceVaultStateV2Async(
                 metadata,
                 prepared.State,
@@ -686,6 +606,7 @@ public sealed partial class CloudSyncService(
             replacementCommitted = true;
             await keyManagement.ActivateRestoredVaultAsync(
                 prepared.DataEncryptionKey,
+                replacementGeneration,
                 cancellationToken).ConfigureAwait(false);
             SetStatus(
                 CloudSyncState.Ready,
@@ -698,7 +619,8 @@ public sealed partial class CloudSyncService(
         {
             if (!replacementCommitted && originalDataEncryptionKey is not null)
             {
-                session.Unlock(originalDataEncryptionKey);
+                if (session.Generation == replacementGeneration)
+                    session.Unlock(originalDataEncryptionKey, replacementGeneration);
             }
 
             if (exception is not OperationCanceledException)
@@ -1149,6 +1071,18 @@ public sealed partial class CloudSyncService(
         }
     }
 
+    public async Task<IDisposable> PauseForResetAsync()
+    {
+        CancelActiveSync();
+        await _operationLock.WaitAsync().ConfigureAwait(false);
+        return new ResetPause(_operationLock);
+    }
+
+    private sealed class ResetPause(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
+
     public void CancelActiveSync() => _activeSync?.Cancel();
 
     public void ResetLocalState()
@@ -1567,7 +1501,7 @@ public sealed partial class CloudSyncService(
         var updated = configuration with
         {
             Version = 2,
-            IsEnabled = true,
+            IsEnabled = configuration.IsEnabled,
             HeadSnapshotIds = [snapshotId],
             Generation = generation,
             LastSuccessfulSyncAt = completedAt,
@@ -1682,7 +1616,8 @@ public sealed partial class CloudSyncService(
         ICloudStorageProvider storage,
         string vaultId,
         ReadOnlyMemory<byte> dataEncryptionKey,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        long acceptedPriorGeneration = 0)
     {
         var headers = await DownloadSnapshotHeadersAsync(storage, cancellationToken).ConfigureAwait(false);
         var valid = new List<DownloadedSnapshot>();
@@ -1701,6 +1636,14 @@ public sealed partial class CloudSyncService(
             }
         }
 
+        var candidates = headers.Where(item => item.Snapshot.Header.VaultId == vaultId).ToArray();
+        if (candidates.Length > 0)
+        {
+            var latest = SelectAuthoritativeSnapshot(candidates);
+            if (latest.Snapshot.Header.Generation > acceptedPriorGeneration &&
+                !valid.Any(item => item.Snapshot.Header.SnapshotId == latest.Snapshot.Header.SnapshotId))
+                throw new CloudKeyChangedException();
+        }
         return valid;
     }
 
@@ -1811,6 +1754,8 @@ public sealed partial class CloudSyncService(
                 (CloudSyncState.QuotaLimited, "Cloud storage is full or temporarily busy. Your changes on this device are safe."),
             CloudResourceLimitException =>
                 (CloudSyncState.CloudCleanupRequired, "Remove old PassCrate backups before syncing again."),
+            CloudKeyChangedException =>
+                (CloudSyncState.ReconnectRequired, "The latest cloud backup uses a different key or is unreadable. Preserve unsynced changes, then restore the current backup with the new passphrase."),
             CloudVaultMismatchException =>
                 (CloudSyncState.VaultMismatch, "Another PassCrate vault already has a backup in this cloud account."),
             HttpRequestException when !networkPolicy.IsInternetAvailable =>

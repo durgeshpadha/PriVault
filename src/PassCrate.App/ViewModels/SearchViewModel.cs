@@ -6,7 +6,7 @@ using PassCrate.Core.Models;
 
 namespace PassCrate.App.ViewModels;
 
-public sealed partial class SearchViewModel(IVaultService vaultService) : BaseViewModel
+public sealed partial class SearchViewModel(IVaultService vaultService) : BaseViewModel, ISensitiveStateViewModel
 {
     private bool isResetting;
     public ObservableCollection<VaultGroup> GroupResults { get; } = [];
@@ -28,6 +28,7 @@ public sealed partial class SearchViewModel(IVaultService vaultService) : BaseVi
         GroupResults.Clear();
         SecretResults.Clear();
         var results = await vaultService.SearchAsync(Query);
+        VaultSession.ValidateAccess();
         foreach (var result in results.Groups)
         {
             GroupResults.Add(result);
@@ -46,6 +47,8 @@ public sealed partial class SearchViewModel(IVaultService vaultService) : BaseVi
     [RelayCommand]
     private static Task OpenGroupAsync(VaultGroup group) =>
         Shell.Current.GoToAsync($"{nameof(Views.GroupDetailsPage)}?id={Uri.EscapeDataString(group.Id)}");
+
+    public void ClearSensitiveState() => ResetState();
 
     public void ResetState()
     {

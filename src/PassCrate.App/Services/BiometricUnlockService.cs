@@ -24,17 +24,41 @@ public interface IBiometricUnlockService
 public sealed class BiometricUnlockService(
     IVaultSession session,
     IDeviceKeyProtectionService deviceProtection,
-    IDeviceCredentialStore credentials) : IBiometricUnlockService
+    IDeviceCredentialStore credentials,
+    IVaultRepository repository) : IBiometricUnlockService
 {
     private const string EnvelopeCredentialName = "biometric.envelope.v2";
     private const string BiometricKeyAlias = "passcrate.biometric.current-set.v2";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private sealed record BiometricCredential(DeviceProtectedPayload Envelope, string VaultKeyBinding);
+
+    private async Task<string> GetVaultKeyBindingAsync()
+    {
+        var metadata = await repository.GetVaultMetadataAsync()
+            ?? throw new PassCrate.Core.Security.VaultLockedException();
+        return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+            metadata.DeviceProtectedWrappedDataEncryptionKey, JsonOptions)));
+    }
+
     public Task<bool> IsAvailableAsync() => IsPlatformAvailableAsync();
 
-    public async Task<bool> IsEnabledAsync() =>
-        await IsPlatformAvailableAsync() &&
-        !string.IsNullOrWhiteSpace(await credentials.GetAsync(EnvelopeCredentialName));
+    public async Task<bool> IsEnabledAsync()
+    {
+        if (!await IsPlatformAvailableAsync()) return false;
+        var json = await credentials.GetAsync(EnvelopeCredentialName);
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            var saved = JsonSerializer.Deserialize<BiometricCredential>(json, JsonOptions);
+            if (saved?.Envelope is not null) return saved.VaultKeyBinding == await GetVaultKeyBindingAsync();
+            // Preserve pre-upgrade enrollment until the first rotation. Rotation
+            // deletes this credential before committing, and new enrollments are bound.
+            var legacy = JsonSerializer.Deserialize<DeviceProtectedPayload>(json, JsonOptions);
+            return legacy?.Policy == DeviceKeyProtectionPolicy.BiometricCurrentSet && legacy.KeyAlias == BiometricKeyAlias;
+        }
+        catch (JsonException) { return false; }
+    }
 
     public async Task<bool> EnableAsync()
     {
@@ -43,6 +67,8 @@ public sealed class BiometricUnlockService(
             return false;
         }
 
+        using var operation = session.EnterOperation();
+        var binding = await GetVaultKeyBindingAsync();
         var dataEncryptionKey = session.UseKey(key => key.ToArray());
         try
         {
@@ -50,13 +76,16 @@ public sealed class BiometricUnlockService(
                 dataEncryptionKey,
                 DeviceKeyProtectionPolicy.BiometricCurrentSet,
                 BiometricKeyAlias);
+            session.ValidateAccess();
             await credentials.SetAsync(
                 EnvelopeCredentialName,
-                JsonSerializer.Serialize(envelope, JsonOptions));
+                JsonSerializer.Serialize(new BiometricCredential(envelope, binding), JsonOptions));
+            session.ValidateAccess();
             return true;
         }
-        catch (OperationCanceledException)
+        catch (Exception exception) when (exception is OperationCanceledException or PassCrate.Core.Security.VaultLockedException)
         {
+            await credentials.RemoveAsync(EnvelopeCredentialName);
             return false;
         }
         finally
@@ -73,6 +102,7 @@ public sealed class BiometricUnlockService(
 
     public async Task<bool> UnlockAsync()
     {
+        var generation = session.Generation;
         var json = await credentials.GetAsync(EnvelopeCredentialName);
         if (string.IsNullOrWhiteSpace(json))
         {
@@ -80,9 +110,12 @@ public sealed class BiometricUnlockService(
         }
 
         DeviceProtectedPayload? envelope;
+        string? binding;
         try
         {
-            envelope = JsonSerializer.Deserialize<DeviceProtectedPayload>(json, JsonOptions);
+            var saved = JsonSerializer.Deserialize<BiometricCredential>(json, JsonOptions);
+            envelope = saved?.Envelope ?? JsonSerializer.Deserialize<DeviceProtectedPayload>(json, JsonOptions);
+            binding = saved?.Envelope is not null ? saved.VaultKeyBinding ?? string.Empty : null;
         }
         catch (JsonException)
         {
@@ -90,7 +123,7 @@ public sealed class BiometricUnlockService(
             return false;
         }
 
-        if (envelope is null ||
+        if (envelope is null || (binding is not null && binding != await GetVaultKeyBindingAsync()) ||
             envelope.Policy != DeviceKeyProtectionPolicy.BiometricCurrentSet ||
             envelope.KeyAlias != BiometricKeyAlias)
         {
@@ -101,12 +134,14 @@ public sealed class BiometricUnlockService(
         byte[]? dataEncryptionKey = null;
         try
         {
+            using var platformAuthentication = session.EnterPlatformAuthentication();
             dataEncryptionKey = await deviceProtection.UnprotectAsync(envelope);
-            session.Unlock(dataEncryptionKey);
+            if (binding is not null && binding != await GetVaultKeyBindingAsync()) return false;
+            session.Unlock(dataEncryptionKey, generation);
             return true;
         }
         catch (Exception exception) when (
-            exception is OperationCanceledException or CryptographicException or PassCrate.Core.Security.DeviceKeyUnavailableException)
+            exception is OperationCanceledException or CryptographicException or PassCrate.Core.Security.DeviceKeyUnavailableException or PassCrate.Core.Security.VaultLockedException)
         {
             if (exception is not OperationCanceledException)
             {

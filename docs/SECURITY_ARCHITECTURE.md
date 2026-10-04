@@ -17,7 +17,7 @@ Five failed passphrase attempts start a persistent 30-second delay. Each subsequ
 
 Secret documents are encrypted whole with AES-256-GCM and a fresh 96-bit nonce. Record ID, group ID, and encryption version are authenticated as associated data, so moving a secret decrypts and re-encrypts it. Temporary plaintext/key byte arrays are zeroed where practical; managed UI strings cannot be guaranteed to be immediately erased.
 
-Secret values and notes are never searchable. Search covers group names, secret names, and field labels. Local searchable names and labels remain visible to an attacker who already extracted the database; cloud files encrypt all of this metadata.
+Secret values and notes are never searchable. Search covers group names, secret names, and field labels. Local names, labels, group presentation fields, and revision payloads are encrypted with authenticated contexts under a separate random storage key. That key is protected by the platform device key, and local recovery envelopes use this protection too. Search compares decrypted names and labels in memory through an unlocked vault service; cloud files continue to encrypt all metadata under the vault DEK. The local storage key is held by the repository for its process lifetime; locking clears the DEK and invalidates service authorization, while repository disposal/reset also clears the storage key.
 
 SQLite is stored under Android `NoBackupFilesDir`. On iOS it is stored in Application Support and marked `NSURLIsExcludedFromBackupKey` after creation or replacement. Android cloud and device-transfer extraction rules exclude roots, files, databases, and shared preferences.
 
@@ -25,7 +25,7 @@ SQLite is stored under Android `NoBackupFilesDir`. On iOS it is stored in Applic
 
 Passphrase KDF parameters are versioned and upgraded after successful authentication when required. Unsupported metadata fails closed. Biometric enrollment is opt-in and stores only a biometric-device-key-protected DEK envelope. Each biometric unlock is an authenticated cryptographic operation; changing biometric enrollment invalidates only that convenience envelope.
 
-Backgrounding, inactivity, manual lock, and detected iOS capture lock the vault and clear the sensitive clipboard. The Auto-lock setting always locks on leaving the app; its 1-, 5-, and 15-minute options additionally lock an open app after inactivity. Android retains `FLAG_SECURE`. iOS observes both legacy capture notifications and live scene-capture trait changes and immediately covers sensitive content.
+Backgrounding, inactivity, manual lock, and detected iOS capture lock the vault and clear the sensitive clipboard. Every lock advances a session generation; pending passphrase/biometric/restore activation must match that generation. User operations preserve it across awaits and mutations revalidate authorization inside their transaction callbacks. A native biometric prompt may temporarily deactivate a window without backgrounding; an actual Stopped event still invalidates it. iOS evaluates capture on startup, activation, and scene changes, and capture blocks key activation. The Auto-lock setting always locks on leaving the app; its 1-, 5-, and 15-minute options additionally lock an open app after inactivity. Android retains `FLAG_SECURE`. iOS observes both legacy capture notifications and live scene-capture trait changes and immediately covers sensitive content.
 
 ## Cloud recovery and V2 snapshots
 
@@ -53,8 +53,12 @@ Snapshots never contain local passphrase KDF metadata, the device-wrapped local 
 
 ## Reset, errors, and dependencies
 
-A reset requires exact `RESET` text plus operating-system phone-owner authentication and is non-cancellable once deletion starts: cancel sync, lock/clear the session, clear the clipboard, delete SQLite/WAL/SHM, delete platform keys and provider credentials, clear preferences/cache, then attempt provider revocation without allowing revocation failure to retain local data. Cloud files are not deleted by local reset. A first-install sentinel purges surviving iOS Keychain/provider state before account or restore flows.
+A reset requires exact `RESET` text plus operating-system phone-owner authentication. Before destructive work it flushes an independent reset journal to disk. It cancels and drains sync, locks the session, attempts clipboard clearing and every local destruction stage, and removes the journal only when all required stages succeed. SQLite/WAL/SHM/rollback journals, platform keys, provider credentials, preferences, and cache are cleared. A clipboard failure does not skip other destruction. Secure startup resumes a pending journal before attaching the normal app shell, independently of the installation preference. Provider revocation remains best effort after local destruction. Cloud files are not deleted by local reset. A first-install sentinel purges surviving iOS Keychain/provider state before account or restore flows.
 
 Create Vault and Restore from Cloud are guarded by one versioned first-use acceptance policy. The local Preferences receipt records only the accepted Terms version, Privacy version, app version, and UTC time. It grants no vault access, is never synchronized, and is cleared by reset. Legal and Help pages remain available while locked and have no vault-service dependencies.
 
 User-facing errors pass through a sanitizer. Provider response bodies, tokens, cryptographic material, and plaintext fields are not logged. Dependency restore uses lock files, NuGet auditing, explicit AndroidX alignment, and CI SBOM generation. Android packaging requires JDK 17 or newer.
+
+## Local metadata storage upgrade
+
+Existing V3 vaults are upgraded in place without changing passphrases, DEKs, record IDs, or cloud V2 snapshots. A transaction encrypts names/labels, group presentation fields, recovery envelopes, and revision payloads and records completion. A durable cleanup flag causes interrupted cleanup to resume. SQLite secure deletion, WAL truncation, and VACUUM reclaim old logical pages before normal startup continues. This cannot erase earlier external copies or guarantee physical erasure on flash. The upgrade is one-way: older application binaries do not understand the newly encrypted local fields.

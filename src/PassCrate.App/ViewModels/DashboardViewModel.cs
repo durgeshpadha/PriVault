@@ -8,7 +8,7 @@ namespace PassCrate.App.ViewModels;
 
 public sealed partial class DashboardViewModel(
     IVaultService vaultService,
-    IConflictRepository conflictRepository) : BaseViewModel
+    IConflictRepository conflictRepository) : BaseViewModel, ISensitiveStateViewModel
 {
     public ObservableCollection<GroupCardViewModel> Groups { get; } = [];
     public ObservableCollection<SecretSummary> RecentSecrets { get; } = [];
@@ -30,6 +30,7 @@ public sealed partial class DashboardViewModel(
 
         var groups = await vaultService.GetGroupsAsync();
         var secrets = await vaultService.GetSecretsAsync();
+        VaultSession.ValidateAccess();
         Groups.Clear();
         foreach (var group in groups)
         {
@@ -49,6 +50,8 @@ public sealed partial class DashboardViewModel(
         var conflicts = await conflictRepository.ListConflictsAsync();
         ConflictBadge = conflicts.Count == 0 ? string.Empty : $"{conflicts.Count} sync conflict(s) need review";
     }, "Unable to load your vault.");
+
+    public void ClearSensitiveState() => ResetState();
 
     public void ResetState()
     {

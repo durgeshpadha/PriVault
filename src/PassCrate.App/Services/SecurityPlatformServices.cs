@@ -1,5 +1,6 @@
 using PassCrate.Core.Interfaces;
 using PassCrate.Core.Security;
+using PassCrate.Infrastructure.Services;
 #if ANDROID
 using Android.App;
 #elif IOS
@@ -33,71 +34,30 @@ public sealed class LocalDataPathProvider : ILocalDataPathProvider
     {
 #if IOS
         using var url = NSUrl.FromFilename(Path.GetDirectoryName(DatabasePath)!);
-        url.SetResource(NSUrl.IsExcludedFromBackupKey, NSNumber.FromBoolean(true), out _);
+        using var excluded = NSNumber.FromBoolean(true);
+        var applied = url.SetResource(NSUrl.IsExcludedFromBackupKey, excluded, out var writeError);
+        using (writeError)
+        {
+            if (!applied || writeError is not null)
+                throw new IOException("Could not exclude vault storage from iOS backup.");
+        }
+        // Use a fresh URL so a cached resource value cannot mask a failed write.
+        using var verificationUrl = NSUrl.FromFilename(Path.GetDirectoryName(DatabasePath)!);
+        var read = verificationUrl.TryGetResource(NSUrl.IsExcludedFromBackupKey, out var value, out var readError);
+        using (value)
+        using (readError)
+        {
+            if (!read || readError is not null || value is not NSNumber number || !number.BoolValue)
+                throw new IOException("Could not verify iOS backup exclusion for vault storage.");
+        }
 #endif
     }
 }
 
-public sealed class SensitiveClipboardService : ISensitiveClipboardService
+public sealed class MauiClipboardAccess : IClipboardAccess
 {
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private CancellationTokenSource? _scheduledClear;
-    private string? _lastWrittenValue;
-
-    public async Task CopyAsync(
-        string sensitiveValue,
-        TimeSpan? clearAfter = null,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(sensitiveValue);
-        await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            _scheduledClear?.Cancel();
-            _scheduledClear?.Dispose();
-            _scheduledClear = new CancellationTokenSource();
-            _lastWrittenValue = sensitiveValue;
-            await Clipboard.Default.SetTextAsync(sensitiveValue);
-            _ = ClearAfterAsync(clearAfter ?? TimeSpan.FromSeconds(30), _scheduledClear.Token);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    public async Task ClearAsync(CancellationToken cancellationToken = default)
-    {
-        await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            _scheduledClear?.Cancel();
-            var current = await Clipboard.Default.GetTextAsync();
-            if (_lastWrittenValue is not null &&
-                string.Equals(current, _lastWrittenValue, StringComparison.Ordinal))
-            {
-                await Clipboard.Default.SetTextAsync(string.Empty);
-            }
-
-            _lastWrittenValue = null;
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    private async Task ClearAfterAsync(TimeSpan delay, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await Task.Delay(delay, cancellationToken);
-            await ClearAsync(CancellationToken.None);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-    }
+    public Task<string?> GetTextAsync() => MainThread.InvokeOnMainThreadAsync(() => Clipboard.Default.GetTextAsync());
+    public Task SetTextAsync(string value) => MainThread.InvokeOnMainThreadAsync(() => Clipboard.Default.SetTextAsync(value));
 }
 
 public sealed class UserErrorMessageMapper : IUserErrorMessageMapper
@@ -115,6 +75,7 @@ public sealed class UserErrorMessageMapper : IUserErrorMessageMapper
         CloudQuotaException => "Your cloud storage is temporarily unavailable or full. Try again later or free some space.",
         CloudResourceLimitException => "PassCrate found too much cloud data to process safely. Remove old backups and try again.",
         CloudRestoreFailedException => "That passphrase could not open this cloud backup. Check it and try again.",
+        CloudKeyChangedException => "The cloud vault key has changed or its latest backup is unreadable. Preserve any unsynced changes, then restore the current backup using the new passphrase.",
         CloudSnapshotUnavailableException => "No usable PassCrate backup was found in this cloud account.",
         CloudVaultMismatchException => "This cloud account already contains a backup for a different PassCrate vault.",
         GroupNotEmptyException => "Move the secrets in this group before deleting it.",
@@ -135,12 +96,17 @@ public sealed class FirstLaunchSecurityService(
     IDeviceKeyProtectionService deviceKeys,
     IGoogleDrivePlatformAuthorization googleAuthorization,
     IVaultRepository repository,
-    IInstallationStateStore installationState) : IFirstLaunchSecurityService
+    IInstallationStateStore installationState,
+    ResetJournal resetJournal,
+    IApplicationResetService resetService) : IFirstLaunchSecurityService
 {
     public async Task EnsureCleanInstallAsync(CancellationToken cancellationToken = default)
     {
+        if (resetJournal.IsPending)
+            await resetService.ResetAsync(CancellationToken.None).ConfigureAwait(false);
         if (installationState.IsCleanupComplete)
         {
+            await repository.InitializeAsync(cancellationToken).ConfigureAwait(false);
             return;
         }
 

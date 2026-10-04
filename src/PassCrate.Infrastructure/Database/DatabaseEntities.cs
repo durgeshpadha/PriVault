@@ -2,6 +2,15 @@ using SQLite;
 
 namespace PassCrate.Infrastructure.Database;
 
+[Table("StorageProtection")]
+internal sealed class StorageProtectionEntity
+{
+    [PrimaryKey] public int Id { get; set; } = 1;
+    public string ProtectedKeyJson { get; set; } = string.Empty;
+    public bool MigrationComplete { get; set; }
+    public bool CleanupPending { get; set; }
+}
+
 [Table("VaultMetadata")]
 internal sealed class VaultMetadataEntity
 {

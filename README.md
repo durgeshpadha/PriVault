@@ -8,11 +8,14 @@ PassCrate has no backend, analytics, or plaintext export. Optional end-to-end en
 
 - one vault passphrase with a 16-character minimum, common-passphrase blocking, and versioned Argon2id derivation
 - random 256-bit DEK, passphrase-derived AES-GCM wrapping, and a device-bound outer wrapper
+- fresh DEK on passphrase changes, with atomic re-encryption of secrets and retained conflict revisions
 - Android Keystore and iOS ThisDeviceOnly/biometric-current-set platform protection
 - persistent exponential passphrase throttling without destructive attempt limits
 - whole-document AES-256-GCM secret encryption with authenticated record metadata
-- Android NoBackup storage/extraction exclusions and iOS backup exclusion
-- app-scoped sensitive clipboard cleanup and live capture/background locking
+- device-protected local metadata and recovery envelopes, with transactional upgrades of existing vaults
+- Android NoBackup storage/extraction exclusions and verified, fail-closed iOS backup exclusion
+- app-scoped sensitive clipboard cleanup with retries after transient errors, and generation-checked capture/background locking
+- durable reset journal with startup recovery after interrupted cleanup
 - V2-only immutable encrypted cloud snapshots with opaque HMAC namespaces
 - associative, commutative, idempotent revision-set merge and explicit conflict review
 - bounded provider streaming, resumable OAuth setup, reconnect/retry states, namespace deletion, and delete-all
@@ -25,9 +28,17 @@ This application has not been deployed. It intentionally does not migrate obsole
 
 ## Cloud recovery behavior
 
-Cloud sync uses the vault passphrase that was current when its recovery envelope was uploaded. A passphrase change first verifies a cloud checkpoint, then commits the new local unlock metadata and pending cloud-recovery state together. If the final cloud publish is interrupted, normal sync retries it without reverting to the former recovery envelope. After that publish succeeds, an older passphrase is not accepted through an older snapshot. Normal synchronization retains the newest ten snapshots for recovery history, plus any older undominated concurrent heads needed for conflict resolution.
+Changing the passphrase generates a fresh encryption key and re-encrypts all secrets and retained conflict revisions without changing their contents or record identifiers. Vaults that have been connected to cloud sync require cloud access for rotation, even if automatic sync is disabled. PassCrate first verifies an old-key cloud checkpoint, then commits the new wrapped key, encrypted records, and pending recovery configuration in one local transaction. If the final cloud publish is interrupted, sync retries it; reconnect cloud sync first if it is disabled. Keep the previous passphrase until the updated cloud backup is confirmed.
+
+After rotation, enable biometric unlock again. Other devices holding the previous key cannot sync with the updated backup: preserve their unsynced changes before restoring the current backup with the new passphrase. Newly encrypted records and future backups cannot be decrypted with the old key. Previously copied backups remain readable with their old key; changing a passphrase cannot revoke those copies.
+
+Normal synchronization retains the newest ten snapshots for the current key, plus older undominated concurrent heads needed for conflict resolution. Rotation does not erase all historical snapshots encrypted under previous keys.
 
 If a connected account contains a different PassCrate vault, the app never overwrites either vault automatically. It offers four explicit choices: verify and restore the cloud vault, upload and verify the local vault before replacing the selected cloud vault, preview and combine both vaults, or disconnect and use another account. Combine matches group names ignoring case and surrounding spaces only when there is one unambiguous phone match; ambiguous records remain separate. It skips identical secrets even after a retry and preserves same-name secrets with different contents in Conflict Review. Users can choose either version or keep both; keeping both appends `(duplicate)` to the cloud copy's name, adding a number when needed to keep names distinct. Unresolved secrets must be resolved before normal editing or deletion. Records sharing an existing ID retain the local version. Destructive choices require clear confirmation and phone-owner authentication.
+
+Clipboard cleanup compares the current text with the value PassCrate copied before clearing it, and retries transient failures every two seconds. Cleanup cannot be guaranteed while the operating system suspends or terminates the app. On iOS, vault storage is opened only after backup exclusion has been set and read back successfully.
+
+See the [security follow-up](docs/SECURITY_FOLLOWUP_2026-10-04.md) for implementation details, validation, and device-testing requirements.
 
 ## Cloud provider registration
 

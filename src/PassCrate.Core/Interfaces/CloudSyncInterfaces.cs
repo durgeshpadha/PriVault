@@ -83,7 +83,8 @@ public interface ISyncRepository
         CancellationToken cancellationToken = default);
     Task CommitPassphraseRotationAsync(
         VaultMetadataV3 metadata,
-        CloudSyncConfiguration configuration,
+        CloudVaultStateV2 state,
+        CloudSyncConfiguration? configuration,
         CancellationToken cancellationToken = default);
     Task<IReadOnlyList<CloudSnapshotCatalogEntry>> GetSnapshotCatalogAsync(
         CancellationToken cancellationToken = default);
@@ -132,6 +133,7 @@ public interface ICloudSyncService
     Task ReconnectAsync(CancellationToken cancellationToken = default);
     Task DeleteCloudVaultAsync(string vaultPassphrase, string typedConfirmation, CancellationToken cancellationToken = default);
     Task DeleteAllProviderDataAsync(string vaultPassphrase, string typedConfirmation, CancellationToken cancellationToken = default);
+    Task<IDisposable> PauseForResetAsync();
     void CancelActiveSync();
     void ResetLocalState();
 }

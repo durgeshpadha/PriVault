@@ -150,11 +150,11 @@ internal sealed class TestContext : IAsyncDisposable
         var kdf = new KeyDerivationService();
         var encryption = new AesGcmEncryptionService();
         var session = new VaultSession();
-        var repository = new SqliteVaultRepository(path, encryption, session);
+        var deviceProtection = new TestDeviceKeyProtectionService(encryption);
+        var repository = new SqliteVaultRepository(path, encryption, session, deviceProtection);
         await repository.InitializeAsync();
         var parameters = new TestParameterProvider();
         var credentials = new TestDeviceCredentialStore();
-        var deviceProtection = new TestDeviceKeyProtectionService(encryption);
         var keys = new KeyManagementService(
             kdf,
             parameters,

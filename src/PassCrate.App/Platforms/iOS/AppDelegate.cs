@@ -11,6 +11,14 @@ public class AppDelegate : MauiUIApplicationDelegate
     private UIView? privacyCover;
     private NSObject? captureObserver;
     private IUITraitChangeRegistration? sceneCaptureRegistration;
+    private UIViewController? captureController;
+    private bool wasCaptured;
+
+    public void RefreshCaptureState()
+    {
+        RegisterSceneCaptureObserver(UIApplication.SharedApplication);
+        HandleCaptureStateChanged(UIApplication.SharedApplication);
+    }
 
     protected override MauiApp CreateMauiApp() => MauiProgram.CreateMauiApp();
 
@@ -31,12 +39,15 @@ public class AppDelegate : MauiUIApplicationDelegate
     public override void OnActivated(UIApplication application)
     {
         base.OnActivated(application);
-        if (!IsScreenCaptured(application))
-        {
-            RemovePrivacyCover();
-        }
-
         RegisterSceneCaptureObserver(application);
+        HandleCaptureStateChanged(application);
+        // MAUI can attach its key window after activation. Re-evaluate after
+        // this run-loop turn, including the initial already-captured state.
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            RegisterSceneCaptureObserver(application);
+            HandleCaptureStateChanged(application);
+        });
     }
 
     public override bool OpenUrl(UIApplication application, NSUrl url, NSDictionary options) =>
@@ -50,7 +61,11 @@ public class AppDelegate : MauiUIApplicationDelegate
             return;
         }
 
-        privacyCover = new UIView(window.Bounds) { BackgroundColor = UIColor.FromRGB(11, 17, 32) };
+        privacyCover = new UIView(window.Bounds)
+        {
+            BackgroundColor = UIColor.FromRGB(11, 17, 32),
+            AutoresizingMask = UIViewAutoresizing.FlexibleWidth | UIViewAutoresizing.FlexibleHeight,
+        };
         var title = new UILabel(window.Bounds)
         {
             Text = "PassCrate\nVault locked",
@@ -70,20 +85,26 @@ public class AppDelegate : MauiUIApplicationDelegate
 
     private void HandleCaptureStateChanged(UIApplication application)
     {
-        if (!IsScreenCaptured(application))
+        var captured = IsScreenCaptured(application);
+        var captureEnded = wasCaptured && !captured;
+        wasCaptured = captured;
+        var services = IPlatformApplication.Current?.Services;
+        services?.GetService<IVaultSession>()?.SetCaptured(captured);
+        if (!captured)
         {
             if (application.ApplicationState == UIApplicationState.Active)
             {
                 RemovePrivacyCover();
-                MainThread.BeginInvokeOnMainThread(async () =>
-                    await Shell.Current.GoToAsync("//unlock"));
+                if (captureEnded && Shell.Current is not null)
+                    MainThread.BeginInvokeOnMainThread(async () => await Shell.Current.GoToAsync("//unlock"));
             }
 
             return;
         }
 
         ShowPrivacyCover(application);
-        var services = IPlatformApplication.Current?.Services;
+        if (Shell.Current?.CurrentPage?.BindingContext is ViewModels.ISensitiveStateViewModel sensitive)
+            sensitive.ClearSensitiveState();
         services?.GetService<ICloudSyncScheduler>()?.NotifyVaultLocked();
         services?.GetService<IKeyManagementService>()?.LockVault();
         _ = services?.GetService<ISensitiveClipboardService>()?.ClearAsync();
@@ -98,12 +119,16 @@ public class AppDelegate : MauiUIApplicationDelegate
 
     private void RegisterSceneCaptureObserver(UIApplication application)
     {
-        if (!OperatingSystem.IsIOSVersionAtLeast(17, 2) || sceneCaptureRegistration is not null)
+        if (!OperatingSystem.IsIOSVersionAtLeast(17, 2))
         {
             return;
         }
 
         var controller = FindKeyWindow(application)?.RootViewController;
+        if (ReferenceEquals(controller, captureController)) return;
+        if (captureController is not null && sceneCaptureRegistration is not null)
+            captureController.UnregisterForTraitChanges(sceneCaptureRegistration);
+        captureController = controller;
         sceneCaptureRegistration = controller?.RegisterForTraitChanges<UITraitSceneCaptureState>(
             (_, _) => HandleCaptureStateChanged(application));
     }
@@ -118,8 +143,9 @@ public class AppDelegate : MauiUIApplicationDelegate
     {
         if (OperatingSystem.IsIOSVersionAtLeast(17, 2))
         {
-            return FindKeyWindow(application)?.WindowScene?.TraitCollection.SceneCaptureState ==
-                UISceneCaptureState.Active;
+            var scene = FindKeyWindow(application)?.WindowScene;
+            // Until a scene exists there is no safe surface on which to unlock.
+            return scene is null || scene.TraitCollection.SceneCaptureState == UISceneCaptureState.Active;
         }
 
         return UIScreen.MainScreen.Captured;

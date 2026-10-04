@@ -25,6 +25,8 @@ public static class MauiProgram
             });
 
         builder.Services.AddSingleton<ILocalDataPathProvider, LocalDataPathProvider>();
+        builder.Services.AddSingleton(services => new ResetJournal(
+            services.GetRequiredService<ILocalDataPathProvider>().DatabasePath + ".reset"));
         builder.Services.AddSingleton<IVaultRepository>(services =>
         {
             var paths = services.GetRequiredService<ILocalDataPathProvider>();
@@ -32,7 +34,8 @@ public static class MauiProgram
             return new SqliteVaultRepository(
                 paths.DatabasePath,
                 services.GetRequiredService<IEncryptionService>(),
-                services.GetRequiredService<IVaultSession>());
+                services.GetRequiredService<IVaultSession>(),
+                services.GetRequiredService<IDeviceKeyProtectionService>());
         });
         builder.Services.AddSingleton<ISyncRepository>(services =>
             (SqliteVaultRepository)services.GetRequiredService<IVaultRepository>());
@@ -54,7 +57,9 @@ public static class MauiProgram
         builder.Services.AddSingleton<IKeyManagementService, KeyManagementService>();
         builder.Services.AddSingleton<IVaultService, VaultService>();
         builder.Services.AddSingleton<ISecureStorageService, MauiSecureStorageService>();
-        builder.Services.AddSingleton<ISensitiveClipboardService, SensitiveClipboardService>();
+        builder.Services.AddSingleton<IClipboardAccess, MauiClipboardAccess>();
+        builder.Services.AddSingleton<ISensitiveClipboardService>(services => new RetryingSensitiveClipboard(
+            services.GetRequiredService<IVaultSession>(), services.GetRequiredService<IClipboardAccess>()));
         builder.Services.AddSingleton<IUserErrorMessageMapper, UserErrorMessageMapper>();
         builder.Services.AddSingleton<IBiometricUnlockService, BiometricUnlockService>();
         builder.Services.AddSingleton<IAutoLockService, AutoLockService>();

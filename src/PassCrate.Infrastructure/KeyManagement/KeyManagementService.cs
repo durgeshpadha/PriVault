@@ -21,27 +21,49 @@ public sealed class KeyManagementService(
     private static readonly byte[] WrappedKeyAssociatedData = Encoding.UTF8.GetBytes("passcrate:wrapped-dek:v3:local");
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
+    private readonly SemaphoreSlim _authenticationGate = new(1, 1);
+
+    private async Task AuthenticateAsync(Func<Task> action, CancellationToken token)
+    {
+        var generation = session.Generation;
+        await _authenticationGate.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            session.ValidateGeneration(generation);
+            await action().ConfigureAwait(false);
+        }
+        finally { _authenticationGate.Release(); }
+    }
+
     public bool IsUnlocked => session.IsUnlocked;
 
-    public async Task InitializeVaultAsync(string passphrase, CancellationToken cancellationToken = default)
+    public Task InitializeVaultAsync(string passphrase, CancellationToken cancellationToken = default) =>
+        AuthenticateAsync(() => InitializeVaultAsyncCore(passphrase, cancellationToken), cancellationToken);
+
+    private async Task InitializeVaultAsyncCore(string passphrase, CancellationToken cancellationToken = default)
     {
+        var generation = session.Generation;
         CredentialPolicy.ValidateVaultPassphrase(passphrase);
         if (await repository.GetVaultMetadataAsync(cancellationToken).ConfigureAwait(false) is not null)
             throw new InvalidOperationException("A vault already exists.");
 
         var dek = RandomNumberGenerator.GetBytes(SecurityDefaults.KeySize);
-        try { await InitializeWithDataEncryptionKeyAsync(passphrase, dek, cancellationToken).ConfigureAwait(false); }
+        try { await InitializeWithDataEncryptionKeyAsync(passphrase, dek, generation, cancellationToken).ConfigureAwait(false); }
         finally { CryptographicOperations.ZeroMemory(dek); }
     }
 
-    public async Task InitializeRestoredVaultAsync(string passphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default)
+    public Task InitializeRestoredVaultAsync(string passphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default, long? expectedGeneration = null) =>
+        AuthenticateAsync(() => InitializeRestoredVaultAsyncCore(passphrase, dataEncryptionKey, cancellationToken, expectedGeneration), cancellationToken);
+
+    private async Task InitializeRestoredVaultAsyncCore(string passphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default, long? expectedGeneration = null)
     {
+        var generation = expectedGeneration ?? session.Generation;
         CredentialPolicy.ValidateVaultPassphrase(passphrase);
         if (dataEncryptionKey.Length != SecurityDefaults.KeySize)
             throw new ArgumentException("The recovered data encryption key is invalid.", nameof(dataEncryptionKey));
         if (await repository.GetVaultMetadataAsync(cancellationToken).ConfigureAwait(false) is not null)
             throw new InvalidOperationException("A vault already exists.");
-        await InitializeWithDataEncryptionKeyAsync(passphrase, dataEncryptionKey, cancellationToken).ConfigureAwait(false);
+        await InitializeWithDataEncryptionKeyAsync(passphrase, dataEncryptionKey, generation, cancellationToken).ConfigureAwait(false);
     }
 
     public Task<VaultMetadataV3> PrepareRestoredVaultMetadataAsync(
@@ -85,11 +107,13 @@ public sealed class KeyManagementService(
 
     public async Task ActivateRestoredVaultAsync(
         ReadOnlyMemory<byte> dataEncryptionKey,
+        long expectedGeneration,
         CancellationToken cancellationToken = default)
     {
         if (dataEncryptionKey.Length != SecurityDefaults.KeySize)
             throw new ArgumentException("The recovered data encryption key is invalid.", nameof(dataEncryptionKey));
-        session.Unlock(dataEncryptionKey.Span);
+        cancellationToken.ThrowIfCancellationRequested();
+        session.Unlock(dataEncryptionKey.Span, expectedGeneration);
         try
         {
             await credentialStore.RemoveAsync(ThrottleCredentialKey, cancellationToken).ConfigureAwait(false);
@@ -101,40 +125,103 @@ public sealed class KeyManagementService(
         }
     }
 
-    public async Task UnlockVaultAsync(string passphrase, CancellationToken cancellationToken = default)
+    public Task UnlockVaultAsync(string passphrase, CancellationToken cancellationToken = default) =>
+        AuthenticateAsync(() => UnlockVaultAsyncCore(passphrase, cancellationToken), cancellationToken);
+
+    private async Task UnlockVaultAsyncCore(string passphrase, CancellationToken cancellationToken = default)
     {
+        var generation = session.Generation;
         var dek = await UnwrapDataEncryptionKeyAsync(passphrase, cancellationToken).ConfigureAwait(false);
-        try { session.Unlock(dek); }
+        try { cancellationToken.ThrowIfCancellationRequested(); session.Unlock(dek, generation); }
         finally { CryptographicOperations.ZeroMemory(dek); }
     }
 
-    public async Task VerifyPassphraseAsync(string passphrase, CancellationToken cancellationToken = default)
+    public Task VerifyPassphraseAsync(string passphrase, CancellationToken cancellationToken = default) =>
+        AuthenticateAsync(() => VerifyPassphraseAsyncCore(passphrase, cancellationToken), cancellationToken);
+
+    private async Task VerifyPassphraseAsyncCore(string passphrase, CancellationToken cancellationToken = default)
     {
         var dek = await UnwrapDataEncryptionKeyAsync(passphrase, cancellationToken).ConfigureAwait(false);
         CryptographicOperations.ZeroMemory(dek);
     }
 
-    public async Task ChangePassphraseAsync(string currentPassphrase, string newPassphrase, CancellationToken cancellationToken = default)
+    public Task ChangePassphraseAsync(string currentPassphrase, string newPassphrase, CancellationToken cancellationToken = default) =>
+        RotateDataKeyAsync(currentPassphrase, newPassphrase, async (oldKey, newKey, metadata, token) =>
+        {
+            var sync = repository as ISyncRepository
+                ?? throw new NotSupportedException("The repository cannot rotate encrypted records atomically.");
+            var configuration = await sync.GetConfigurationAsync(token).ConfigureAwait(false);
+            if (configuration is not null)
+                throw new InvalidOperationException("Change this vault's passphrase through cloud sync to rotate recovery too.");
+            var state = await sync.ExportStateV2Async(Guid.NewGuid().ToString("N"), token).ConfigureAwait(false);
+            var rotated = DataKeyRotation.Reencrypt(state, oldKey, newKey, encryption);
+            await sync.CommitPassphraseRotationAsync(metadata, rotated, null, token).ConfigureAwait(false);
+        }, cancellationToken);
+
+    public Task RotateDataKeyAsync(string currentPassphrase, string newPassphrase,
+        Func<ReadOnlyMemory<byte>, ReadOnlyMemory<byte>, VaultMetadataV3, CancellationToken, Task> commit,
+        CancellationToken cancellationToken = default) => AuthenticateAsync(async () =>
     {
         CredentialPolicy.ValidateVaultPassphrase(newPassphrase);
-        var dek = await UnwrapDataEncryptionKeyAsync(currentPassphrase, cancellationToken).ConfigureAwait(false);
+        session.ValidateAccess();
+        var oldKey = await UnwrapDataEncryptionKeyAsync(currentPassphrase, cancellationToken).ConfigureAwait(false);
+        var newKey = RandomNumberGenerator.GetBytes(SecurityDefaults.KeySize);
         try
         {
-            var metadata = await repository.GetVaultMetadataAsync(cancellationToken).ConfigureAwait(false)
-                ?? throw new InvalidOperationException("No local vault exists.");
-            await CreateV3MetadataAsync(metadata, newPassphrase, dek, cancellationToken).ConfigureAwait(false);
-            session.Unlock(dek);
+            using var rotation = session.EnterKeyRotation();
+            var generation = session.Generation;
+            var committed = false;
+            VaultMetadataV3? metadata = null;
+            try
+            {
+                metadata = await PreparePassphraseChangeMetadataAsync(newPassphrase, newKey, cancellationToken).ConfigureAwait(false);
+                // Remove the old biometric shortcut before committing any new key.
+                await credentialStore.RemoveAsync("biometric.envelope.v2", cancellationToken).ConfigureAwait(false);
+                await deviceProtection.DeleteKeyAsync("passcrate.biometric.current-set.v2", cancellationToken).ConfigureAwait(false);
+                await commit(oldKey, newKey, metadata, cancellationToken).ConfigureAwait(false);
+                committed = true;
+            }
+            finally
+            {
+                var outcomeKnown = true;
+                if (!committed && metadata is not null)
+                {
+                    // A caller can fail after SQLite committed (for example a UI
+                    // status handler). Never install a key based on that exception.
+                    try
+                    {
+                        var durable = await repository.GetVaultMetadataAsync(CancellationToken.None).ConfigureAwait(false);
+                        committed = durable is not null && CryptographicOperations.FixedTimeEquals(
+                            durable.DeviceProtectedWrappedDataEncryptionKey.Payload.Ciphertext,
+                            metadata.DeviceProtectedWrappedDataEncryptionKey.Payload.Ciphertext);
+                    }
+                    catch { outcomeKnown = false; }
+                }
+                rotation.Dispose();
+                if (outcomeKnown)
+                {
+                    try { session.Unlock(committed ? newKey : oldKey, generation); }
+                    catch (VaultLockedException) { /* Backgrounding must keep the vault locked. */ }
+                }
+            }
         }
-        finally { CryptographicOperations.ZeroMemory(dek); }
-    }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(oldKey);
+            CryptographicOperations.ZeroMemory(newKey);
+        }
+    }, cancellationToken);
 
     public void LockVault() => session.Lock();
 
-    private async Task InitializeWithDataEncryptionKeyAsync(string passphrase, ReadOnlyMemory<byte> dek, CancellationToken cancellationToken)
+    private async Task InitializeWithDataEncryptionKeyAsync(string passphrase, ReadOnlyMemory<byte> dek, long generation, CancellationToken cancellationToken)
     {
         var metadata = await PrepareRestoredVaultMetadataAsync(passphrase, dek, cancellationToken).ConfigureAwait(false);
+        session.ValidateGeneration(generation);
         await repository.SaveVaultMetadataAsync(metadata, cancellationToken).ConfigureAwait(false);
-        await ActivateRestoredVaultAsync(dek, cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
+        session.Unlock(dek.Span, generation);
+        await credentialStore.RemoveAsync(ThrottleCredentialKey, cancellationToken).ConfigureAwait(false);
     }
 
     private async Task<byte[]> UnwrapDataEncryptionKeyAsync(string passphrase, CancellationToken cancellationToken)
@@ -156,8 +243,12 @@ public sealed class KeyManagementService(
             var wrapped = JsonSerializer.Deserialize<EncryptedPayload>(serialized, JsonOptions) ?? throw new VaultCorruptedException();
             kek = await keyDerivation.DeriveKeyAsync(passphrase, metadata.PassphraseKdf.Salt, metadata.PassphraseKdf, cancellationToken).ConfigureAwait(false);
             var dek = encryption.Decrypt(wrapped, kek, WrappedKeyAssociatedData);
-            await ResetThrottleAsync(metadata, cancellationToken).ConfigureAwait(false);
-            return dek;
+            try
+            {
+                await ResetThrottleAsync(metadata, cancellationToken).ConfigureAwait(false);
+                return dek;
+            }
+            catch { CryptographicOperations.ZeroMemory(dek); throw; }
         }
         catch (CryptographicException)
         {

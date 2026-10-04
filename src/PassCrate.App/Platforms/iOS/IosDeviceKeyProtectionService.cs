@@ -77,7 +77,7 @@ public sealed class IosDeviceKeyProtectionService : IDeviceKeyProtectionService
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var query = CreateQuery(keyAlias);
-        _ = SecKeyChain.Remove(query);
+        RemoveChecked(query);
         return Task.CompletedTask;
     }
 
@@ -88,7 +88,7 @@ public sealed class IosDeviceKeyProtectionService : IDeviceKeyProtectionService
         {
             Service = KeychainService,
         };
-        _ = SecKeyChain.Remove(query);
+        RemoveChecked(query);
         return Task.CompletedTask;
     }
 
@@ -131,7 +131,7 @@ public sealed class IosDeviceKeyProtectionService : IDeviceKeyProtectionService
             if (authenticated is null)
             {
                 using var query = CreateQuery(alias);
-                _ = SecKeyChain.Remove(query);
+                RemoveChecked(query);
                 throw new OperationCanceledException("Biometric authentication was cancelled.");
             }
 
@@ -172,4 +172,11 @@ public sealed class IosDeviceKeyProtectionService : IDeviceKeyProtectionService
         Service = KeychainService,
         Account = alias,
     };
+    private static void RemoveChecked(SecRecord query)
+    {
+        var status = SecKeyChain.Remove(query);
+        if (status is not (SecStatusCode.Success or SecStatusCode.ItemNotFound))
+            throw new InvalidOperationException("iOS Keychain deletion did not complete.");
+    }
+
 }

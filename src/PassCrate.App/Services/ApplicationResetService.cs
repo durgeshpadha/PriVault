@@ -1,4 +1,5 @@
 using PassCrate.Core.Interfaces;
+using PassCrate.Infrastructure.Services;
 
 namespace PassCrate.App.Services;
 
@@ -13,14 +14,19 @@ public sealed class ApplicationResetService(
     ICloudAuthorizationService cloudAuthorization,
     IAutoLockService autoLock,
     IInstallationStateStore installationState,
-    HttpClient httpClient) : IApplicationResetService
+    HttpClient httpClient,
+    ResetJournal resetJournal) : IApplicationResetService
 {
     public async Task ResetAsync(CancellationToken cancellationToken = default)
     {
         // Destructive confirmation is owned by the caller. Once started, local
-        // cleanup is deliberately non-cancellable and is retried at first launch
-        // if Preferences were cleared before an interruption.
+        // cleanup is deliberately non-cancellable and the independent journal
+        // forces retry at startup after an interruption.
         cancellationToken.ThrowIfCancellationRequested();
+        resetJournal.Begin();
+        cloudSync.CancelActiveSync();
+        session.Lock();
+        using var pause = await cloudSync.PauseForResetAsync();
         PassCrate.Core.Models.CloudProviderKind? provider = null;
         try
         {
@@ -44,16 +50,22 @@ public sealed class ApplicationResetService(
             {
             }
         }
-        cloudSync.CancelActiveSync();
-        session.Lock();
-        await clipboard.ClearAsync(CancellationToken.None);
-        await repository.DeleteAllAsync(CancellationToken.None);
-        await deviceKeys.DeleteAllKeysAsync(CancellationToken.None);
-        await credentials.RemoveNamespaceAsync(CancellationToken.None);
-        installationState.ClearUserPreferencesForReset();
-        autoLock.UpdateTimeout(PassCrate.Core.Models.AutoLockTimeout.OneMinute);
-        cloudSync.ResetLocalState();
-        ClearCacheDirectory();
+        // Clipboard failure cannot retain the encrypted database or keys.
+        // Keep the journal pending on any failed stage, but attempt all stages.
+        await resetJournal.FinishAsync([
+            () => clipboard.ClearAsync(CancellationToken.None),
+            () => repository.DeleteAllAsync(CancellationToken.None),
+            () => deviceKeys.DeleteAllKeysAsync(CancellationToken.None),
+            () => credentials.RemoveNamespaceAsync(CancellationToken.None),
+            () =>
+            {
+                installationState.ClearUserPreferencesForReset();
+                autoLock.UpdateTimeout(PassCrate.Core.Models.AutoLockTimeout.OneMinute);
+                cloudSync.ResetLocalState();
+                ClearCacheDirectory();
+                return Task.CompletedTask;
+            },
+        ]);
 
         try
         {
@@ -85,23 +97,16 @@ public sealed class ApplicationResetService(
 
     private static void ClearCacheDirectory()
     {
-        try
+        var cacheRoot = Path.GetFullPath(FileSystem.CacheDirectory);
+        if (!Directory.Exists(cacheRoot)) return;
+        foreach (var file in Directory.EnumerateFiles(cacheRoot, "*", SearchOption.AllDirectories))
         {
-            var cacheRoot = Path.GetFullPath(FileSystem.CacheDirectory);
-            foreach (var file in Directory.EnumerateFiles(cacheRoot, "*", SearchOption.AllDirectories))
+            var resolved = Path.GetFullPath(file);
+            if (Path.GetRelativePath(cacheRoot, resolved).StartsWith("..", StringComparison.Ordinal))
             {
-                var resolved = Path.GetFullPath(file);
-                if (resolved.StartsWith(cacheRoot, StringComparison.OrdinalIgnoreCase))
-                {
-                    File.Delete(resolved);
-                }
+                throw new IOException("Cache cleanup escaped its directory.");
             }
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
+            File.Delete(resolved);
         }
     }
 }

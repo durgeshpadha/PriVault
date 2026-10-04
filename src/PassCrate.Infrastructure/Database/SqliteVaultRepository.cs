@@ -8,7 +8,7 @@ using SQLite;
 
 namespace PassCrate.Infrastructure.Database;
 
-public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, IConflictRepository, IAsyncDisposable
+public sealed partial class SqliteVaultRepository : IVaultRepository, ISyncRepository, IConflictRepository, IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private SQLiteAsyncConnection _database;
@@ -20,12 +20,14 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
     public SqliteVaultRepository(
         string databasePath,
         IEncryptionService? encryption = null,
-        IVaultSession? session = null)
+        IVaultSession? session = null,
+        IDeviceKeyProtectionService? deviceProtection = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(databasePath);
         DatabasePath = Path.GetFullPath(databasePath);
         _encryption = encryption;
         _session = session;
+        _deviceProtection = deviceProtection ?? throw new ArgumentNullException(nameof(deviceProtection));
         Directory.CreateDirectory(Path.GetDirectoryName(DatabasePath)!);
         _database = CreateConnection(DatabasePath);
     }
@@ -57,7 +59,8 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
                 typeof(CloudSyncConfigurationEntity),
                 typeof(SyncRecordRevisionEntity),
                 typeof(CloudSnapshotCatalogEntity),
-                typeof(CloudRestoreJournalEntity)).ConfigureAwait(false);
+                typeof(CloudRestoreJournalEntity),
+                typeof(StorageProtectionEntity)).ConfigureAwait(false);
             var existingSchema = await _database.FindAsync<SchemaVersionEntity>(1).ConfigureAwait(false);
             if (existingSchema is { Version: < 3 })
             {
@@ -76,6 +79,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
             {
                 await RollBackInterruptedRestoreAsync().ConfigureAwait(false);
             }
+            await InitializeStorageProtectionAsync(cancellationToken).ConfigureAwait(false);
             _initialized = true;
         }
         finally
@@ -108,6 +112,8 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
             CreatedAtUnixMs = metadata.CreatedAt.ToUnixTimeMilliseconds(),
             UpdatedAtUnixMs = metadata.UpdatedAt.ToUnixTimeMilliseconds(),
         }).ConfigureAwait(false);
+        if (_storageKey is null)
+            await InitializeStorageProtectionAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<VaultGroup>> GetGroupsAsync(CancellationToken cancellationToken = default)
@@ -117,7 +123,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
             .OrderBy(group => group.SortOrder)
             .ThenBy(group => group.Name)
             .ToListAsync().ConfigureAwait(false);
-        return entities.Select(ToModel).ToArray();
+        return entities.Select(ToModel).OrderBy(group => group.SortOrder).ThenBy(group => group.Name).ToArray();
     }
 
     public async Task<VaultGroup?> GetGroupAsync(string id, CancellationToken cancellationToken = default)
@@ -129,20 +135,22 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
 
     public async Task SaveGroupAsync(VaultGroup group, CancellationToken cancellationToken = default)
     {
+        using var operation = (_session ?? throw new VaultLockedException()).EnterOperation();
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        await _database.RunInTransactionAsync(connection =>
+        await _database.RunInTransactionAsync(connection => _session.ExecuteAuthorized(() =>
         {
             connection.InsertOrReplace(ToEntity(group));
             MarkChangedV2(connection, SyncEntityKind.Group, group.Id, group, isDeleted: false);
-        }).ConfigureAwait(false);
+        })).ConfigureAwait(false);
     }
 
     public async Task DeleteGroupAsync(string id, CancellationToken cancellationToken = default)
     {
+        using var operation = (_session ?? throw new VaultLockedException()).EnterOperation();
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        await _database.RunInTransactionAsync(connection =>
+        await _database.RunInTransactionAsync(connection => _session.ExecuteAuthorized(() =>
         {
             var existing = connection.Find<GroupEntity>(id);
             connection.Delete<GroupEntity>(id);
@@ -152,7 +160,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
                 id,
                 existing is null ? null : ToModel(existing),
                 isDeleted: true);
-        }).ConfigureAwait(false);
+        })).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<SecretSummary>> GetSecretSummariesAsync(
@@ -167,11 +175,11 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         }
 
         var entities = await query.OrderByDescending(secret => secret.UpdatedAtUnixMs).ToListAsync().ConfigureAwait(false);
-        return entities.Select(entity => new SecretSummary(
+        return entities.Select(ToModel).Select(entity => new SecretSummary(
             entity.Id,
             entity.GroupId,
             entity.Name,
-            DateTimeOffset.FromUnixTimeMilliseconds(entity.UpdatedAtUnixMs))).ToArray();
+            entity.UpdatedAt)).ToArray();
     }
 
     public async Task<IReadOnlyList<SecretSummary>> SearchSecretsAsync(
@@ -186,16 +194,16 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
 
         var normalized = query.Trim();
         var entities = await _database.Table<SecretEntity>().ToListAsync().ConfigureAwait(false);
-        var matches = entities
+        var matches = entities.Select(ToModel)
             .Where(entity =>
                 entity.Name.Contains(normalized, StringComparison.OrdinalIgnoreCase) ||
                 entity.SearchableFieldNames.Contains(normalized, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(entity => entity.UpdatedAtUnixMs)
+            .OrderByDescending(entity => entity.UpdatedAt)
             .Select(entity => new SecretSummary(
                 entity.Id,
                 entity.GroupId,
                 entity.Name,
-                DateTimeOffset.FromUnixTimeMilliseconds(entity.UpdatedAtUnixMs)))
+                entity.UpdatedAt))
             .ToArray();
         return matches;
     }
@@ -234,9 +242,10 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
 
     public async Task SaveSecretAsync(VaultSecret secret, CancellationToken cancellationToken = default)
     {
+        using var operation = (_session ?? throw new VaultLockedException()).EnterOperation();
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        await _database.RunInTransactionAsync(connection =>
+        await _database.RunInTransactionAsync(connection => _session.ExecuteAuthorized(() =>
         {
             if (HasConflict(connection, SyncEntityKind.Secret, secret.Id))
             {
@@ -244,14 +253,15 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
             }
             connection.InsertOrReplace(ToEntity(secret));
             MarkChangedV2(connection, SyncEntityKind.Secret, secret.Id, secret, isDeleted: false);
-        }).ConfigureAwait(false);
+        })).ConfigureAwait(false);
     }
 
     public async Task DeleteSecretAsync(string id, CancellationToken cancellationToken = default)
     {
+        using var operation = (_session ?? throw new VaultLockedException()).EnterOperation();
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        await _database.RunInTransactionAsync(connection =>
+        await _database.RunInTransactionAsync(connection => _session.ExecuteAuthorized(() =>
         {
             if (HasConflict(connection, SyncEntityKind.Secret, id))
             {
@@ -264,7 +274,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
                 id,
                 payload: null,
                 isDeleted: true);
-        }).ConfigureAwait(false);
+        })).ConfigureAwait(false);
     }
 
     public async Task MoveSecretsAsync(
@@ -505,10 +515,17 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         }).ConfigureAwait(false);
     }
 
-    public async Task ReplaceVaultStateV2Async(
+    public Task ReplaceVaultStateV2Async(
         VaultMetadataV3 metadata,
         CloudVaultStateV2 state,
         CloudSyncConfiguration configuration,
+        CancellationToken cancellationToken = default) =>
+        CommitPassphraseRotationAsync(metadata, state, configuration, cancellationToken);
+
+    public async Task CommitPassphraseRotationAsync(
+        VaultMetadataV3 metadata,
+        CloudVaultStateV2 state,
+        CloudSyncConfiguration? configuration,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(metadata);
@@ -599,23 +616,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
                 }
             }
 
-            connection.InsertOrReplace(ToEntity(configuration));
-        }).ConfigureAwait(false);
-    }
-
-    public async Task CommitPassphraseRotationAsync(
-        VaultMetadataV3 metadata,
-        CloudSyncConfiguration configuration,
-        CancellationToken cancellationToken = default)
-    {
-        ArgumentNullException.ThrowIfNull(metadata);
-        ArgumentNullException.ThrowIfNull(configuration);
-        await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
-        cancellationToken.ThrowIfCancellationRequested();
-        await _database.RunInTransactionAsync(connection =>
-        {
-            connection.InsertOrReplace(ToEntity(metadata));
-            connection.InsertOrReplace(ToEntity(configuration));
+            if (configuration is not null) connection.InsertOrReplace(ToEntity(configuration));
         }).ConfigureAwait(false);
     }
 
@@ -798,11 +799,12 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         string resolvingDeviceId,
         CancellationToken cancellationToken = default)
     {
+        using var operation = (_session ?? throw new VaultLockedException()).EnterOperation();
         ArgumentNullException.ThrowIfNull(request);
         ArgumentException.ThrowIfNullOrWhiteSpace(resolvingDeviceId);
         await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
         cancellationToken.ThrowIfCancellationRequested();
-        await _database.RunInTransactionAsync(connection =>
+        await _database.RunInTransactionAsync(connection => _session.ExecuteAuthorized(() =>
         {
             var entities = connection.Table<SyncRecordRevisionEntity>()
                 .Where(entity =>
@@ -822,16 +824,17 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
             {
                 ResolveSecretConflict(connection, entities, request, resolvingDeviceId);
             }
-        }).ConfigureAwait(false);
+        })).ConfigureAwait(false);
     }
 
     public async Task DeleteAllAsync(CancellationToken cancellationToken = default)
     {
-        await EnsureInitializedAsync(cancellationToken).ConfigureAwait(false);
+        cancellationToken.ThrowIfCancellationRequested();
         await _database.CloseAsync().ConfigureAwait(false);
+        ClearStorageKey();
         _initialized = false;
 
-        foreach (var path in new[] { DatabasePath, $"{DatabasePath}-wal", $"{DatabasePath}-shm" })
+        foreach (var path in new[] { DatabasePath, $"{DatabasePath}-wal", $"{DatabasePath}-shm", $"{DatabasePath}-journal" })
         {
             if (File.Exists(path))
             {
@@ -842,12 +845,12 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         // Keep the repository usable after reset while ensuring the previous
         // database pages and sidecar files are physically removed first.
         _database = CreateConnection(DatabasePath);
-        await InitializeAsync(cancellationToken).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
     {
         await _database.CloseAsync().ConfigureAwait(false);
+        ClearStorageKey();
         _initializationLock.Dispose();
     }
 
@@ -918,23 +921,23 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         UpdatedAtUnixMs = metadata.UpdatedAt.ToUnixTimeMilliseconds(),
     };
 
-    private static VaultGroup ToModel(GroupEntity entity) => new()
+    private VaultGroup ToModel(GroupEntity entity) => new()
     {
         Id = entity.Id,
-        Name = entity.Name,
-        Icon = entity.Icon,
-        Color = entity.Color,
+        Name = Unseal(entity.Name, $"name:{entity.Id}"),
+        Icon = Unseal(entity.Icon, $"icon:{entity.Id}"),
+        Color = Unseal(entity.Color, $"color:{entity.Id}"),
         SortOrder = entity.SortOrder,
         CreatedAt = DateTimeOffset.FromUnixTimeMilliseconds(entity.CreatedAtUnixMs),
         UpdatedAt = DateTimeOffset.FromUnixTimeMilliseconds(entity.UpdatedAtUnixMs),
     };
 
-    private static VaultSecret ToModel(SecretEntity entity) => new()
+    private VaultSecret ToModel(SecretEntity entity) => new()
     {
         Id = entity.Id,
         GroupId = entity.GroupId,
-        Name = entity.Name,
-        SearchableFieldNames = entity.SearchableFieldNames,
+        Name = Unseal(entity.Name, $"name:{entity.Id}"),
+        SearchableFieldNames = Unseal(entity.SearchableFieldNames, $"labels:{entity.Id}"),
         EncryptedPayload = new EncryptedPayload
         {
             Version = entity.EncryptionVersion,
@@ -948,14 +951,14 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         UpdatedAt = DateTimeOffset.FromUnixTimeMilliseconds(entity.UpdatedAtUnixMs),
     };
 
-    private static CloudSyncConfiguration ToModel(CloudSyncConfigurationEntity entity) => new()
+    private CloudSyncConfiguration ToModel(CloudSyncConfigurationEntity entity) => new()
     {
         Version = entity.Version,
         IsEnabled = entity.IsEnabled,
         Provider = (CloudProviderKind)entity.Provider,
         VaultId = entity.VaultId,
         DeviceId = entity.DeviceId,
-        Recovery = Deserialize<RecoveryKeyEnvelope>(entity.RecoveryJson),
+        Recovery = Deserialize<RecoveryKeyEnvelope>(Unseal(entity.RecoveryJson, $"recovery:{entity.VaultId}")),
         WifiOnly = entity.WifiOnly,
         HeadSnapshotIds = Deserialize<string[]>(entity.HeadSnapshotIdsJson),
         Generation = entity.Generation,
@@ -965,23 +968,23 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         IsRecoveryUploadPending = entity.IsRecoveryUploadPending,
     };
 
-    private static GroupEntity ToEntity(VaultGroup group) => new()
+    private GroupEntity ToEntity(VaultGroup group) => new()
     {
         Id = group.Id,
-        Name = group.Name,
-        Icon = group.Icon,
-        Color = group.Color,
+        Name = Seal(group.Name, $"name:{group.Id}"),
+        Icon = Seal(group.Icon, $"icon:{group.Id}"),
+        Color = Seal(group.Color, $"color:{group.Id}"),
         SortOrder = group.SortOrder,
         CreatedAtUnixMs = group.CreatedAt.ToUnixTimeMilliseconds(),
         UpdatedAtUnixMs = group.UpdatedAt.ToUnixTimeMilliseconds(),
     };
 
-    private static SecretEntity ToEntity(VaultSecret secret) => new()
+    private SecretEntity ToEntity(VaultSecret secret) => new()
     {
         Id = secret.Id,
         GroupId = secret.GroupId,
-        Name = secret.Name,
-        SearchableFieldNames = secret.SearchableFieldNames,
+        Name = Seal(secret.Name, $"name:{secret.Id}"),
+        SearchableFieldNames = Seal(secret.SearchableFieldNames, $"labels:{secret.Id}"),
         Algorithm = secret.EncryptedPayload.Algorithm,
         Nonce = secret.EncryptedPayload.Nonce,
         Ciphertext = secret.EncryptedPayload.Ciphertext,
@@ -991,7 +994,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         UpdatedAtUnixMs = secret.UpdatedAt.ToUnixTimeMilliseconds(),
     };
 
-    private static CloudSyncConfigurationEntity ToEntity(CloudSyncConfiguration configuration) => new()
+    private CloudSyncConfigurationEntity ToEntity(CloudSyncConfiguration configuration) => new()
     {
         Id = 1,
         Version = configuration.Version,
@@ -999,7 +1002,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         Provider = (int)configuration.Provider,
         VaultId = configuration.VaultId,
         DeviceId = configuration.DeviceId,
-        RecoveryJson = JsonSerializer.Serialize(configuration.Recovery, JsonOptions),
+        RecoveryJson = Seal(JsonSerializer.Serialize(configuration.Recovery, JsonOptions), $"recovery:{configuration.VaultId}"),
         WifiOnly = configuration.WifiOnly,
         HeadSnapshotIdsJson = JsonSerializer.Serialize(configuration.HeadSnapshotIds, JsonOptions),
         Generation = configuration.Generation,
@@ -1007,7 +1010,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         IsRecoveryUploadPending = configuration.IsRecoveryUploadPending,
     };
 
-    private static SyncRecordRevisionEntity ToEntity<T>(
+    private SyncRecordRevisionEntity ToEntity<T>(
         string recordId,
         SyncEntityKind kind,
         SyncRecordRevision<T> revision) => new()
@@ -1020,10 +1023,10 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         DeletedAtUnixMs = revision.DeletedAt?.ToUnixTimeMilliseconds(),
         IsConflict = revision.IsConflict,
         ContentFingerprint = revision.ContentFingerprint,
-        PayloadJson = revision.Payload is null ? null : JsonSerializer.Serialize(revision.Payload, JsonOptions),
+        PayloadJson = revision.Payload is null ? null : Seal(JsonSerializer.Serialize(revision.Payload, JsonOptions), $"revision:{(int)kind}:{recordId}:{revision.RevisionId}"),
     };
 
-    private static SyncRecordRevision<VaultGroup> ToGroupRevision(SyncRecordRevisionEntity entity) => new()
+    private SyncRecordRevision<VaultGroup> ToGroupRevision(SyncRecordRevisionEntity entity) => new()
     {
         RevisionId = entity.RevisionId,
         Vector = Deserialize<VersionVector>(entity.VersionVectorJson),
@@ -1035,10 +1038,10 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         ContentFingerprint = entity.ContentFingerprint,
         Payload = string.IsNullOrWhiteSpace(entity.PayloadJson)
             ? null
-            : Deserialize<VaultGroup>(entity.PayloadJson),
+            : Deserialize<VaultGroup>(Unseal(entity.PayloadJson, $"revision:{entity.EntityKind}:{entity.RecordId}:{entity.RevisionId}")),
     };
 
-    private static SyncRecordRevision<VaultSecret> ToSecretRevision(SyncRecordRevisionEntity entity) => new()
+    private SyncRecordRevision<VaultSecret> ToSecretRevision(SyncRecordRevisionEntity entity) => new()
     {
         RevisionId = entity.RevisionId,
         Vector = Deserialize<VersionVector>(entity.VersionVectorJson),
@@ -1050,10 +1053,10 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         ContentFingerprint = entity.ContentFingerprint,
         Payload = string.IsNullOrWhiteSpace(entity.PayloadJson)
             ? null
-            : Deserialize<VaultSecret>(entity.PayloadJson),
+            : Deserialize<VaultSecret>(Unseal(entity.PayloadJson, $"revision:{entity.EntityKind}:{entity.RecordId}:{entity.RevisionId}")),
     };
 
-    private static void MarkChangedV2<T>(
+    private void MarkChangedV2<T>(
         SQLiteConnection connection,
         SyncEntityKind kind,
         string recordId,
@@ -1098,7 +1101,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         UpdateConflictFlags(connection, kind, recordId);
     }
 
-    private static void EnsureInitialRevision<T>(
+    private void EnsureInitialRevision<T>(
         SQLiteConnection connection,
         SyncEntityKind kind,
         string recordId,
@@ -1201,7 +1204,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
         };
     }
 
-    private static SyncConflictSet CreateConflictSet(
+    private SyncConflictSet CreateConflictSet(
         SyncEntityKind entityKind,
         string recordId,
         IReadOnlyList<SyncRecordRevisionEntity> entities)
@@ -1524,7 +1527,7 @@ public sealed class SqliteVaultRepository : IVaultRepository, ISyncRepository, I
                 ?? throw new InvalidDataException("Invalid secret document.");
             var existingNames = connection.Table<SecretEntity>()
                 .Where(item => item.GroupId == source.GroupId)
-                .Select(item => item.Name)
+                .Select(item => Unseal(item.Name, $"name:{item.Id}"))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
             var baseName = document.Name.Trim();
             var name = $"{baseName} (duplicate)";

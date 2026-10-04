@@ -37,7 +37,7 @@ public sealed class IosDeviceCredentialStore : IDeviceCredentialStore
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var query = CreateQuery(key);
-        _ = SecKeyChain.Remove(query);
+        RemoveChecked(query);
         query.Accessible = SecAccessible.AfterFirstUnlockThisDeviceOnly;
         query.ValueData = NSData.FromArray(Encoding.UTF8.GetBytes(value));
         if (SecKeyChain.Add(query) != SecStatusCode.Success)
@@ -52,7 +52,7 @@ public sealed class IosDeviceCredentialStore : IDeviceCredentialStore
     {
         cancellationToken.ThrowIfCancellationRequested();
         using var query = CreateQuery(key);
-        _ = SecKeyChain.Remove(query);
+        RemoveChecked(query);
         return Task.CompletedTask;
     }
 
@@ -63,7 +63,7 @@ public sealed class IosDeviceCredentialStore : IDeviceCredentialStore
         {
             Service = KeychainService,
         };
-        _ = SecKeyChain.Remove(query);
+        RemoveChecked(query);
         return Task.CompletedTask;
     }
 
@@ -72,4 +72,11 @@ public sealed class IosDeviceCredentialStore : IDeviceCredentialStore
         Service = KeychainService,
         Account = key,
     };
+    private static void RemoveChecked(SecRecord query)
+    {
+        var status = SecKeyChain.Remove(query);
+        if (status is not (SecStatusCode.Success or SecStatusCode.ItemNotFound))
+            throw new InvalidOperationException("iOS Keychain deletion did not complete.");
+    }
+
 }

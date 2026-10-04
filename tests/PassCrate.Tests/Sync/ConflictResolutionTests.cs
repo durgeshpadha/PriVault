@@ -10,6 +10,7 @@ public sealed class ConflictResolutionTests
     public async Task GroupDeletionConflict_IsNamedAndAcceptDeletionRemovesGroup()
     {
         await using var context = await TestContext.CreateAsync();
+        await context.Keys.InitializeVaultAsync("correct horse battery staple 2026");
         var now = DateTimeOffset.UtcNow;
         var group = new VaultGroup
         {
@@ -64,6 +65,7 @@ public sealed class ConflictResolutionTests
     public async Task GroupConflict_RejectsSecretOnlyKeepBothAction()
     {
         await using var context = await TestContext.CreateAsync();
+        await context.Keys.InitializeVaultAsync("correct horse battery staple 2026");
         var now = DateTimeOffset.UtcNow;
         var first = new VaultGroup
         {

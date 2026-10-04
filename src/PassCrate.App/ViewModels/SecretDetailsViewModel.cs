@@ -26,6 +26,7 @@ public sealed partial class SecretDetailsViewModel(
         SecretId = id;
         HasUnresolvedConflict = await conflicts.HasConflictAsync(SyncEntityKind.Secret, id);
         var document = await vaultService.ReadSecretAsync(id);
+        VaultSession.ValidateAccess();
         Name = document.Name;
         Notes = document.Notes;
         Fields.Clear();
@@ -36,15 +37,17 @@ public sealed partial class SecretDetailsViewModel(
     }, "Unable to open this secret.");
 
     [RelayCommand]
-    private async Task CopyFieldAsync(SecretFieldItemViewModel field)
+    private async Task CopyFieldAsync(SecretFieldItemViewModel field) => await RunBusyAsync(async () =>
     {
+        using var operation = VaultSession.EnterOperation();
         var seconds = Math.Clamp((await repository.GetSettingsAsync()).ClipboardClearSeconds, 5, 300);
         await sensitiveClipboard.CopyAsync(field.Value, TimeSpan.FromSeconds(seconds));
-    }
+    }, "Unable to complete this vault action.");
 
     [RelayCommand]
-    private async Task CopyNotesAsync()
+    private async Task CopyNotesAsync() => await RunBusyAsync(async () =>
     {
+        using var operation = VaultSession.EnterOperation();
         if (string.IsNullOrWhiteSpace(Notes))
         {
             return;
@@ -52,7 +55,7 @@ public sealed partial class SecretDetailsViewModel(
 
         var seconds = Math.Clamp((await repository.GetSettingsAsync()).ClipboardClearSeconds, 5, 300);
         await sensitiveClipboard.CopyAsync(Notes, TimeSpan.FromSeconds(seconds));
-    }
+    }, "Unable to complete this vault action.");
 
     [RelayCommand]
     private Task EditAsync() => HasUnresolvedConflict
@@ -64,8 +67,9 @@ public sealed partial class SecretDetailsViewModel(
         $"{nameof(Views.ConflictReviewPage)}?entityKind={(int)SyncEntityKind.Secret}&recordId={Uri.EscapeDataString(SecretId)}");
 
     [RelayCommand]
-    private async Task DeleteAsync()
+    private async Task DeleteAsync() => await RunBusyAsync(async () =>
     {
+        using var operation = VaultSession.EnterOperation();
         var confirmed = await Shell.Current.DisplayAlertAsync(
             "Delete secret?",
             "This permanently removes the encrypted secret from this device.",
@@ -79,7 +83,7 @@ public sealed partial class SecretDetailsViewModel(
         await vaultService.DeleteSecretAsync(SecretId);
         ClearSensitiveState();
         await Shell.Current.GoToAsync("..");
-    }
+    }, "Unable to complete this vault action.");
 
     public void ClearSensitiveState()
     {

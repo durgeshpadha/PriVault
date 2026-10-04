@@ -16,7 +16,7 @@ public sealed class VaultService(
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     public Task<IReadOnlyList<VaultGroup>> GetGroupsAsync(CancellationToken cancellationToken = default) =>
-        repository.GetGroupsAsync(cancellationToken);
+        AuthorizedAsync(() => repository.GetGroupsAsync(cancellationToken));
 
     public async Task<VaultGroup> CreateGroupAsync(
         string name,
@@ -24,6 +24,7 @@ public sealed class VaultService(
         string color,
         CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         if (string.IsNullOrWhiteSpace(name))
         {
             throw new UserInputValidationException("Enter a group name.");
@@ -39,6 +40,7 @@ public sealed class VaultService(
             UpdatedAt = now,
         };
         await repository.SaveGroupAsync(group, cancellationToken).ConfigureAwait(false);
+        session.ValidateAccess();
         syncScheduler.NotifyVaultChanged();
         return group;
     }
@@ -50,6 +52,7 @@ public sealed class VaultService(
         string color,
         CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         if (string.IsNullOrWhiteSpace(name))
         {
             throw new UserInputValidationException("Enter a group name.");
@@ -63,6 +66,7 @@ public sealed class VaultService(
             Color = string.IsNullOrWhiteSpace(color) ? group.Color : color,
             UpdatedAt = DateTimeOffset.UtcNow,
         }, cancellationToken).ConfigureAwait(false);
+        session.ValidateAccess();
         syncScheduler.NotifyVaultChanged();
     }
 
@@ -71,6 +75,7 @@ public sealed class VaultService(
         string? moveSecretsToGroupId,
         CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         var secrets = await repository.GetSecretSummariesAsync(groupId, cancellationToken).ConfigureAwait(false);
         if (secrets.Count > 0 && string.IsNullOrWhiteSpace(moveSecretsToGroupId))
         {
@@ -93,21 +98,23 @@ public sealed class VaultService(
         }
 
         await repository.DeleteGroupAsync(groupId, cancellationToken).ConfigureAwait(false);
+        session.ValidateAccess();
         syncScheduler.NotifyVaultChanged();
     }
 
     public Task<IReadOnlyList<SecretSummary>> GetSecretsAsync(
         string? groupId = null,
         CancellationToken cancellationToken = default) =>
-        repository.GetSecretSummariesAsync(groupId, cancellationToken);
+        AuthorizedAsync(() => repository.GetSecretSummariesAsync(groupId, cancellationToken));
 
     public Task<VaultSearchResults> SearchAsync(
         string query,
         CancellationToken cancellationToken = default) =>
-        repository.SearchAsync(query, cancellationToken);
+        AuthorizedAsync(() => repository.SearchAsync(query, cancellationToken));
 
     public async Task<SecretDocument> ReadSecretAsync(string id, CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         var secret = await repository.GetSecretAsync(id, cancellationToken).ConfigureAwait(false)
             ?? throw new KeyNotFoundException("Secret not found.");
         var associatedData = CreateAssociatedData(secret.Id, secret.GroupId, secret.EncryptionVersion);
@@ -116,8 +123,10 @@ public sealed class VaultService(
         {
             plaintext = session.UseKey(key =>
                 encryption.Decrypt(secret.EncryptedPayload, key.Span, associatedData));
-            return JsonSerializer.Deserialize<SecretDocument>(plaintext, JsonOptions)
+            var document = JsonSerializer.Deserialize<SecretDocument>(plaintext, JsonOptions)
                 ?? throw new VaultCorruptedException();
+            session.ValidateAccess();
+            return document;
         }
         catch (CryptographicException)
         {
@@ -141,6 +150,7 @@ public sealed class VaultService(
         SecretDocument document,
         CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         if (await repository.GetGroupAsync(groupId, cancellationToken).ConfigureAwait(false) is null)
         {
             throw new KeyNotFoundException("Group not found.");
@@ -169,6 +179,7 @@ public sealed class VaultService(
         SecretDocument document,
         CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         ValidateDocument(document);
         var existing = await repository.GetSecretAsync(id, cancellationToken).ConfigureAwait(false)
             ?? throw new KeyNotFoundException("Secret not found.");
@@ -188,7 +199,9 @@ public sealed class VaultService(
 
     public async Task DeleteSecretAsync(string id, CancellationToken cancellationToken = default)
     {
+        using var operation = session.EnterOperation();
         await repository.DeleteSecretAsync(id, cancellationToken).ConfigureAwait(false);
+        session.ValidateAccess();
         syncScheduler.NotifyVaultChanged();
     }
 
@@ -209,12 +222,21 @@ public sealed class VaultService(
             var payload = session.UseKey(key => encryption.Encrypt(plaintext, key.Span, associatedData));
             await repository.SaveSecretAsync(secret with { EncryptedPayload = payload }, cancellationToken)
                 .ConfigureAwait(false);
-            syncScheduler.NotifyVaultChanged();
+            session.ValidateAccess();
+        syncScheduler.NotifyVaultChanged();
         }
         finally
         {
             CryptographicOperations.ZeroMemory(plaintext);
         }
+    }
+
+    private async Task<T> AuthorizedAsync<T>(Func<Task<T>> action)
+    {
+        using var operation = session.EnterOperation();
+        var result = await action().ConfigureAwait(false);
+        session.ValidateAccess();
+        return result;
     }
 
     private static void ValidateDocument(SecretDocument document)

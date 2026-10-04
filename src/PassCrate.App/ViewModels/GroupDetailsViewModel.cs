@@ -6,7 +6,7 @@ using PassCrate.Core.Models;
 
 namespace PassCrate.App.ViewModels;
 
-public sealed partial class GroupDetailsViewModel(IVaultService vaultService) : BaseViewModel
+public sealed partial class GroupDetailsViewModel(IVaultService vaultService) : BaseViewModel, ISensitiveStateViewModel
 {
     public ObservableCollection<SecretSummary> Secrets { get; } = [];
 
@@ -26,9 +26,18 @@ public sealed partial class GroupDetailsViewModel(IVaultService vaultService) : 
         Secrets.Clear();
         foreach (var secret in await vaultService.GetSecretsAsync(id))
         {
+            VaultSession.ValidateAccess();
             Secrets.Add(secret);
         }
     }, "Unable to load this group.");
+
+    public void ClearSensitiveState()
+    {
+        Secrets.Clear();
+        Name = "Group";
+        Icon = "◇";
+        Color = "#4F46E5";
+    }
 
     [RelayCommand]
     private Task AddSecretAsync() =>
@@ -43,8 +52,9 @@ public sealed partial class GroupDetailsViewModel(IVaultService vaultService) : 
         Shell.Current.GoToAsync($"{nameof(Views.GroupEditorPage)}?id={Uri.EscapeDataString(GroupId)}");
 
     [RelayCommand]
-    private async Task DeleteAsync()
+    private async Task DeleteAsync() => await RunBusyAsync(async () =>
     {
+        using var operation = VaultSession.EnterOperation();
         string? destinationId = null;
         if (Secrets.Count > 0)
         {
@@ -84,5 +94,5 @@ public sealed partial class GroupDetailsViewModel(IVaultService vaultService) : 
 
         await vaultService.DeleteGroupAsync(GroupId, destinationId);
         await Shell.Current.GoToAsync("..");
-    }
+    }, "Unable to complete this vault action.");
 }

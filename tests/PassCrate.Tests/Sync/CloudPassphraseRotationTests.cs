@@ -186,7 +186,7 @@ public sealed class CloudPassphraseRotationTests
             });
 
             await sync.ChangePassphraseAsync(OldPassphrase, NewPassphrase);
-            await olderDeviceSync.SynchronizeAsync();
+            await Assert.ThrowsAsync<CloudKeyChangedException>(() => olderDeviceSync.SynchronizeAsync());
         }
 
         await using var destination = await TestContext.CreateAsync();
@@ -274,6 +274,8 @@ public sealed class CloudPassphraseRotationTests
         var storage = new InMemoryCloudStorageProvider();
         var sync = CreateService(context, storage);
         await sync.EnableAsync(CloudProviderKind.GoogleDrive, OldPassphrase);
+        var group = await context.Vault.CreateGroupAsync("Recovery", "R", "#123456");
+        var secretId = await context.Vault.AddSecretAsync(group.Id, new SecretDocument { Name = "Email", Notes = "survives retry" });
         storage.CorruptUploadedDownloadAfter = 2;
 
         await sync.ChangePassphraseAsync(OldPassphrase, NewPassphrase);
@@ -284,6 +286,9 @@ public sealed class CloudPassphraseRotationTests
         Assert.True((await context.Repository.GetConfigurationAsync())!.IsRecoveryUploadPending);
         Assert.Equal(CloudSyncState.Error, sync.Status.State);
 
+        context.Session.Lock();
+        await context.Keys.UnlockVaultAsync(NewPassphrase);
+        Assert.Equal("survives retry", (await context.Vault.ReadSecretAsync(secretId)).Notes);
         await sync.SynchronizeAsync();
 
         Assert.False((await context.Repository.GetConfigurationAsync())!.IsRecoveryUploadPending);
@@ -302,6 +307,7 @@ public sealed class CloudPassphraseRotationTests
             VaultId = backup.VaultId,
             VaultPassphrase = NewPassphrase,
         });
+        Assert.Equal("survives retry", (await restored.Vault.ReadSecretAsync(secretId)).Notes);
     }
 
     [Fact]
@@ -636,6 +642,70 @@ public sealed class CloudPassphraseRotationTests
             },
         },
     };
+
+    [Fact]
+    public async Task Rotation_StolenOldSnapshotKeyCannotDecryptFutureSnapshots()
+    {
+        await using var context = await TestContext.CreateAsync();
+        await context.Keys.InitializeVaultAsync(OldPassphrase);
+        var group = await context.Vault.CreateGroupAsync("Accounts", "A", "#123456");
+        await context.Vault.AddSecretAsync(group.Id, new SecretDocument { Name = "Before", Notes = "preserved" });
+        var storage = new InMemoryCloudStorageProvider();
+        var sync = CreateService(context, storage);
+        await sync.EnableAsync(CloudProviderKind.GoogleDrive, OldPassphrase);
+        var codec = new CloudSnapshotService(context.Kdf, new TestParameterProvider(), context.Encryption);
+        var originalFile = Assert.Single(await storage.ListAsync());
+        await using var originalStream = await storage.DownloadAsync(originalFile.ProviderFileId);
+        using var originalBuffer = new MemoryStream();
+        await originalStream.CopyToAsync(originalBuffer);
+        var stolenSnapshot = codec.DeserializeSnapshotV2(originalBuffer.ToArray());
+        var stolenKey = await codec.RecoverDataEncryptionKeyAsync(stolenSnapshot, OldPassphrase);
+        try
+        {
+            await sync.ChangePassphraseAsync(OldPassphrase, NewPassphrase);
+            await context.Vault.AddSecretAsync(group.Id, new SecretDocument { Name = "After", Notes = "future secret" });
+            await sync.SynchronizeAsync();
+            var newestFile = (await storage.ListAsync()).MaxBy(file => file.ModifiedAt)!;
+            Assert.NotEqual(originalFile.OpaqueName.Split('-')[1], newestFile.OpaqueName.Split('-')[1]);
+            await using var newestStream = await storage.DownloadAsync(newestFile.ProviderFileId);
+            using var newestBuffer = new MemoryStream();
+            await newestStream.CopyToAsync(newestBuffer);
+            var newest = codec.DeserializeSnapshotV2(newestBuffer.ToArray());
+            Assert.ThrowsAny<System.Security.Cryptography.CryptographicException>(() => codec.DecryptState(newest, stolenKey));
+
+            await using var restored = await TestContext.CreateAsync();
+            var restore = CreateService(restored, storage);
+            var backup = Assert.Single(await restore.FindVaultsAsync(CloudProviderKind.GoogleDrive));
+            await restore.RestoreAsync(new CloudRestoreRequest
+            {
+                Provider = CloudProviderKind.GoogleDrive, VaultId = backup.VaultId, VaultPassphrase = NewPassphrase,
+            });
+            var secrets = await restored.Vault.GetSecretsAsync();
+            Assert.Equal(2, secrets.Count);
+            Assert.Equal("preserved", (await restored.Vault.ReadSecretAsync(secrets.Single(item => item.Name == "Before").Id)).Notes);
+            Assert.Equal("future secret", (await restored.Vault.ReadSecretAsync(secrets.Single(item => item.Name == "After").Id)).Notes);
+        }
+        finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(stolenKey); }
+    }
+
+    [Fact]
+    public async Task Rotation_DisconnectedVaultRemainsDisabledAndCanReconnect()
+    {
+        await using var context = await TestContext.CreateAsync();
+        await context.Keys.InitializeVaultAsync(OldPassphrase);
+        var group = await context.Vault.CreateGroupAsync("Accounts", "A", "#123456");
+        var secretId = await context.Vault.AddSecretAsync(group.Id, new SecretDocument { Name = "Email", Notes = "kept" });
+        var storage = new InMemoryCloudStorageProvider();
+        var sync = CreateService(context, storage);
+        await sync.EnableAsync(CloudProviderKind.GoogleDrive, OldPassphrase);
+        await sync.DisconnectAsync();
+        await sync.ChangePassphraseAsync(OldPassphrase, NewPassphrase);
+        Assert.False((await context.Repository.GetConfigurationAsync())!.IsEnabled);
+        Assert.Equal("kept", (await context.Vault.ReadSecretAsync(secretId)).Notes);
+        await sync.EnableAsync(CloudProviderKind.GoogleDrive, NewPassphrase);
+        Assert.True((await context.Repository.GetConfigurationAsync())!.IsEnabled);
+        Assert.Equal("kept", (await context.Vault.ReadSecretAsync(secretId)).Notes);
+    }
 
     private static CloudSyncService CreateService(
         TestContext context,

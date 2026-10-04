@@ -58,6 +58,18 @@ public interface IEncryptionService
 public interface IVaultSession
 {
     bool IsUnlocked { get; }
+    long Generation { get; }
+    bool HasOperation { get; }
+    void ValidateGeneration(long generation);
+    bool IsPlatformAuthenticationInProgress { get; }
+    IDisposable EnterPlatformAuthentication();
+    void Unlock(ReadOnlySpan<byte> dataEncryptionKey, long expectedGeneration);
+    void SetForeground(bool foreground);
+    void SetCaptured(bool captured);
+    IDisposable EnterOperation();
+    IDisposable EnterKeyRotation();
+    void ValidateAccess();
+    void ExecuteAuthorized(Action action);
     T UseKey<T>(Func<ReadOnlyMemory<byte>, T> operation);
     void Unlock(ReadOnlySpan<byte> dataEncryptionKey);
     void Lock();
@@ -67,12 +79,15 @@ public interface IKeyManagementService
 {
     bool IsUnlocked { get; }
     Task InitializeVaultAsync(string passphrase, CancellationToken cancellationToken = default);
-    Task InitializeRestoredVaultAsync(string passphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default);
+    Task InitializeRestoredVaultAsync(string passphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default, long? expectedGeneration = null);
     Task<VaultMetadataV3> PrepareRestoredVaultMetadataAsync(string passphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default);
     Task<VaultMetadataV3> PreparePassphraseChangeMetadataAsync(string newPassphrase, ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default);
-    Task ActivateRestoredVaultAsync(ReadOnlyMemory<byte> dataEncryptionKey, CancellationToken cancellationToken = default);
+    Task ActivateRestoredVaultAsync(ReadOnlyMemory<byte> dataEncryptionKey, long expectedGeneration, CancellationToken cancellationToken = default);
     Task UnlockVaultAsync(string passphrase, CancellationToken cancellationToken = default);
     Task VerifyPassphraseAsync(string passphrase, CancellationToken cancellationToken = default);
     Task ChangePassphraseAsync(string currentPassphrase, string newPassphrase, CancellationToken cancellationToken = default);
+    Task RotateDataKeyAsync(string currentPassphrase, string newPassphrase,
+        Func<ReadOnlyMemory<byte>, ReadOnlyMemory<byte>, VaultMetadataV3, CancellationToken, Task> commit,
+        CancellationToken cancellationToken = default);
     void LockVault();
 }
